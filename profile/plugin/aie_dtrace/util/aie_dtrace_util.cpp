@@ -234,6 +234,63 @@ namespace xdp::aie::dtrace {
     return byUc;
   }
 
+  std::vector<CoreDmaRunningCapture> parseCoreDmaRunningJson()
+  {
+    std::vector<CoreDmaRunningCapture> captures;
+
+    const std::filesystem::path jsonPath =
+        std::filesystem::current_path() / "core_dma_running_cycles.json";
+
+    std::error_code ec;
+    if (!std::filesystem::exists(jsonPath, ec)) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+          "AIE dtrace: core DMA running cycles file not found: " + jsonPath.string()
+          + "; the IFM lock stall is not gated.");
+      return captures;
+    }
+
+    boost::property_tree::ptree pt;
+    try {
+      boost::property_tree::read_json(jsonPath.string(), pt);
+    }
+    catch (const std::exception& e) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+          std::string("AIE dtrace: failed to parse ") + jsonPath.string() + ": " + e.what());
+      return captures;
+    }
+
+    auto capturesNode = pt.get_child_optional("captures");
+    if (!capturesNode) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+          "AIE dtrace: " + jsonPath.string() + " has no captures array.");
+      return captures;
+    }
+
+    size_t dropped = 0;
+    for (const auto& item : *capturesNode) {
+      const auto& node = item.second;
+      auto line = node.get_optional<int64_t>("asm_line");
+      if (!line || *line <= 0 || *line > static_cast<int64_t>(UINT32_MAX)) {
+        ++dropped;
+        continue;
+      }
+      CoreDmaRunningCapture capture;
+      capture.asmLine = static_cast<uint32_t>(*line);
+      auto running = node.get_optional<int64_t>("IFM_running");
+      if (running && *running > 0)
+        capture.ifmRunning = static_cast<uint64_t>(*running);
+      captures.push_back(capture);
+    }
+
+    if (dropped > 0) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+          "AIE dtrace: dropped " + std::to_string(dropped) + " capture(s) without a valid"
+          " asm_line from " + jsonPath.string() + ".");
+    }
+
+    return captures;
+  }
+
   uint8_t getPlioSouthStreamPortIndex(uint8_t channel)
   {
     // south0 -> physical stream-switch port 2 (slots 0/1 are tile_control/fifo).

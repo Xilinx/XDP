@@ -127,6 +127,21 @@ struct DmaTileSpec {
   const char* dmaName;        // Counter name prefix, e.g. "s2mm0"
   const char* comboNameB;     // Combo 0 DMA event name, e.g. "stream_starvation"
   const char* comboNameD;     // Combo 1 DMA event name, e.g. "memory_backpressure"
+  bool gateLockStall;         // Broadcast the lock stall gated by PERF_CNT_2 (IFM tile only)
+};
+
+/**
+ * @brief PERF_CNT_2 thresholds for the gated lock stall of the compute_io_bound IFM tile
+ *
+ * Loaded from core_dma_running_cycles.json. Each value is the IFM Port_Running count of
+ * the interval that starts at a probe (or at the begin block); 0xFFFFFFFF stands for an
+ * interval with no count, so PERF_CNT_2 never fires and the gate stays open.
+ */
+struct IfmGateSchedule {
+  bool enabled = false;
+  uint64_t tileAddress = 0;                       // IFM core tile base address
+  uint32_t beginEventValue = 0xFFFFFFFF;          // Threshold until the first probe
+  std::map<uint32_t, uint32_t> eventValueAfterLine;  // Probe asm line -> next threshold
 };
 
 /**
@@ -412,9 +427,23 @@ private:
   // ascending, so the two probe kinds are interleaved by line. A clock-stop
   // probe writes counter 0's event-value ceiling, points counter 2's stop at
   // PERF_CNT_0, then generates PL User Event 1. On a shared line it is emitted
-  // before the timestamp read.
+  // before the timestamp read. The control program that reads the IFM gate's
+  // counter 2 gets one timestamp jprobe per line, each ending with the gate writes.
   void writePlioReadWindowProbes(std::ofstream& ctFile,
       const std::vector<ASMFileInfo>& asmFileInfoList);
+
+  // Load core_dma_running_cycles.json into ifmGate for the IFM tile at the given absolute
+  // core row. Leaves ifmGate disabled when the file yields no captures.
+  void buildIfmGateSchedule(uint8_t row);
+
+  // The probe writes that follow the counter reads on the IFM gate's control program:
+  // reset core counter 2, load the next PERF_CNT_2 threshold, and clear and re-arm the
+  // self-holding combo.
+  void writeIfmGateProbeWrites(std::ofstream& ctFile, uint32_t line);
+
+  // Warn about SAVE_TIMESTAMPS lines of the IFM gate's control program that have no JSON
+  // capture, and about JSON captures that match no such line.
+  void reportIfmGateLineMatch(int ucNumber, const std::vector<uint32_t>& probeLines);
 
   /**
    * @brief Append the compute_io_bound counters and begin-block writes
@@ -533,6 +562,12 @@ private:
    * Only Performance_Control1 is written, as on the first tile, and with a mask that
    * covers only counter 2's fields, so counter 3 is left unprogrammed.
    *
+   * When spec.gateLockStall is set and ifmGate is enabled, the broadcast lock stall is
+   * gated instead: counter 2's event value is loaded with the first PERF_CNT_2
+   * threshold, and the core combos are set up as a hold (combo 0 = PERF_CNT_2 OR combo
+   * 0) and a gate (combo 1 = lock stall AND NOT combo 0). Combo 1 is broadcast on the
+   * lock stall channel, so it stays low from PERF_CNT_2 until a probe clears the hold.
+   *
    * @param column Partition-relative core tile column
    * @param row Absolute core tile row
    * @param spec DMA channel watched by this tile
@@ -637,6 +672,7 @@ private:
   uint8_t coreRowStart;       // Absolute row of the first AIE core row (aie_tile_row_start)
   uint8_t coreNumRows;        // Number of AIE core rows (aie_tile_num_rows)
   uint8_t partitionStartCol;  // Absolute start column of the hw_context partition
+  IfmGateSchedule ifmGate;    // Set by appendComputeIoBoundConfig; read by the probe writer
 
   // Base offsets by module type
   static constexpr uint64_t CORE_MODULE_BASE_OFFSET   = 0x00037520;
@@ -662,6 +698,7 @@ private:
   // (XAIE_ECC_PERFCOUNTER_ID in xaie_ecc.c). Counters programmed there did not stick.
   static constexpr uint64_t CM_PERF_CTRL1     = 0x00037504;  // Counters 2,3 start/stop events
   static constexpr uint64_t CM_PERF_COUNTER0  = 0x00037520;  // Counter 0 (Counter N at +4*N)
+  static constexpr uint64_t CM_PERF_COUNTER2_EVENT_VALUE = 0x00037588;  // PERF_CNT_2 threshold
   static constexpr uint64_t CM_PC_EVENT0      = 0x00038020;  // PC_Event0 (1..3 at +4 each)
   static constexpr uint64_t CM_EVENT_GROUP_CORE_STALL_ENABLE = 0x00034508;
   static constexpr uint32_t PC_EVENT_VALID    = 0x80000000;  // PC_Event Valid bit (bit 31)
@@ -731,7 +768,8 @@ private:
   // compute_io_bound also programs one tile per watched DMA channel in the core rows
   // above the first (S2MM 0, S2MM 1 and MM2S 0 at row offsets 1, 2 and 3). Each pairs its
   // core's lock stall with two of that channel's DMA events, and measures the channel's
-  // Port_Running cycles.
+  // Port_Running cycles. When core_dma_running_cycles.json is present, the S2MM 0 tile
+  // pairs a gated lock stall instead, and its counter 2 is reset at every probe.
 
   // aie2ps memory module DMA events (xaie_events_aie2ps.h), channel N at base + N.
   static constexpr uint8_t MEM_DMA_S2MM_0_STREAM_STARVATION_EVENT   = 35;
@@ -754,6 +792,15 @@ private:
 
   // Performance_Control1 fields for core module counter 2 only.
   static constexpr uint32_t CM_PERF_CTRL1_CTR2_MASK = 0x00007F7F;
+
+  // Gated lock stall on the IFM tile. Core combo 0 = PERF_CNT_2 OR combo 0 itself, so
+  // once PERF_CNT_2 fires it holds high until B is cleared. Core combo 1 = lock stall
+  // AND NOT combo 0, and that is what is broadcast in place of the raw lock stall. The
+  // hold relies on combo outputs being registered, which is not confirmed on hardware.
+  static constexpr uint8_t  CORE_PERF_CNT_2_EVENT    = 7;
+  static constexpr uint8_t  CORE_COMBO_EVENT_0_EVENT = 9;
+  static constexpr uint8_t  CORE_COMBO_EVENT_1_EVENT = 10;
+  static constexpr uint32_t IFM_GATE_EVENT_VALUE_NONE = 0xFFFFFFFF;
 
   // Combo_Event_Inputs packs four 7-bit event ids: A at 0, B at 8, C at 16, D at 24.
   // Combo_Event_Control holds one 2-bit op per combo, 8 bits apart, and 0 selects AND
@@ -795,6 +842,20 @@ private:
   // XAie_EventComboOps: AND is 0 (COMBO_AND above), E1 AND NOT E2 is 1, OR is 2.
   static constexpr uint32_t COMBO_AND_NOT_E2 = 1;
   static constexpr uint32_t COMBO_OR         = 2;
+
+  // IFM gate core combos: A = PERF_CNT_2, B = combo 0, C = lock stall, D = combo 0, with
+  // combo 0 = A OR B and combo 1 = C AND NOT D. Writing B = NONE (0) clears the hold;
+  // writing it back re-arms it.
+  static constexpr uint32_t IFM_GATE_COMBO_INPUTS_CLEARED =
+      static_cast<uint32_t>(CORE_PERF_CNT_2_EVENT)
+    | (static_cast<uint32_t>(LOCK_STALL_EVENT) << 16)
+    | (static_cast<uint32_t>(CORE_COMBO_EVENT_0_EVENT) << 24);
+  static constexpr uint32_t IFM_GATE_COMBO_INPUTS_ARMED =
+      IFM_GATE_COMBO_INPUTS_CLEARED | (static_cast<uint32_t>(CORE_COMBO_EVENT_0_EVENT) << 8);
+  static constexpr uint32_t IFM_GATE_COMBO_CONTROL = COMBO_OR | (COMBO_AND_NOT_E2 << 8);
+  static_assert(IFM_GATE_COMBO_INPUTS_CLEARED == 0x091A0007, "IFM gate combo inputs");
+  static_assert(IFM_GATE_COMBO_INPUTS_ARMED == 0x091A0907, "IFM gate combo inputs");
+  static_assert(IFM_GATE_COMBO_CONTROL == 0x00000102, "IFM gate combo control");
 
   // Bandwidth monitoring constants
   static constexpr uint8_t NUM_BANDWIDTH_COUNTERS = 4;

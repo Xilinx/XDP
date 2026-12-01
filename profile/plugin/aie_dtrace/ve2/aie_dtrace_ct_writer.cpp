@@ -20,6 +20,7 @@
 #include <map>
 #include <numeric>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <vector>
 
@@ -1208,29 +1209,49 @@ void AieDtraceCTWriter::writePlioReadWindowProbes(
       : std::map<int, std::vector<xdp::aie::dtrace::PlWtsProbe>>{};
   std::map<int, bool> usedUc;
 
-  // One timestamp jprobe for a contiguous run of SAVE_TIMESTAMPS lines.
+  // The control program that reads the IFM gate's counter 2 also carries its writes.
+  const uint64_t ifmCounter2Address = ifmGate.tileAddress + CM_PERF_COUNTER0 + 8;
+  auto carriesIfmGate = [&](const ASMFileInfo& asmFileInfo) {
+    return ifmGate.enabled &&
+        std::any_of(asmFileInfo.counters.begin(), asmFileInfo.counters.end(),
+                    [&](const CTCounterInfo& ctr) { return ctr.address == ifmCounter2Address; });
+  };
+
+  // One timestamp jprobe for a contiguous run of SAVE_TIMESTAMPS lines. The IFM gate
+  // loads a different threshold at every line, so there each line is its own jprobe.
   auto writeTimestampProbe = [&](const ASMFileInfo& asmFileInfo,
                                  const std::vector<uint32_t>& lines) {
     if (lines.empty() || asmFileInfo.counters.empty())
       return;
 
     const std::string basename = fs::path(asmFileInfo.filename).filename().string();
-    ctFile << "jprobe:" << basename
-           << ":uc" << asmFileInfo.ucNumber
-           << ":line";
-    for (size_t i = 0; i < lines.size(); i++) {
-      if (i > 0)
-        ctFile << ",";
-      ctFile << lines[i];
+    auto writeProbe = [&](const std::vector<uint32_t>& probeLines, bool gate) {
+      ctFile << "jprobe:" << basename
+             << ":uc" << asmFileInfo.ucNumber
+             << ":line";
+      for (size_t i = 0; i < probeLines.size(); i++) {
+        if (i > 0)
+          ctFile << ",";
+        ctFile << probeLines[i];
+      }
+      ctFile << "\n{\n";
+      ctFile << "    ts_" << asmFileInfo.asmId << " = timestamp32()\n";
+      // Sequential result names (_0, _1, _2, ...) become the dump keys.
+      for (size_t i = 0; i < asmFileInfo.counters.size(); i++) {
+        ctFile << "    _" << i << " = read_reg("
+               << formatAddress(asmFileInfo.counters[i].address) << ")\n";
+      }
+      if (gate)
+        writeIfmGateProbeWrites(ctFile, probeLines.front());
+      ctFile << "}\n\n";
+    };
+
+    if (carriesIfmGate(asmFileInfo)) {
+      for (const auto line : lines)
+        writeProbe({line}, true);
+    } else {
+      writeProbe(lines, false);
     }
-    ctFile << "\n{\n";
-    ctFile << "    ts_" << asmFileInfo.asmId << " = timestamp32()\n";
-    // Sequential result names (_0, _1, _2, ...) become the dump keys.
-    for (size_t i = 0; i < asmFileInfo.counters.size(); i++) {
-      ctFile << "    _" << i << " = read_reg("
-             << formatAddress(asmFileInfo.counters[i].address) << ")\n";
-    }
-    ctFile << "}\n\n";
   };
 
   auto writeClockProbe = [&](const ASMFileInfo& asmFileInfo,
@@ -1302,6 +1323,9 @@ void AieDtraceCTWriter::writePlioReadWindowProbes(
     if (timestampLines.empty() && tasks.empty())
       continue;
 
+    if (carriesIfmGate(asmFileInfo))
+      reportIfmGateLineMatch(asmFileInfo.ucNumber, timestampLines);
+
     const std::string basename = fs::path(asmFileInfo.filename).filename().string();
     ctFile << "# Probes for " << basename
            << " (columns " << asmFileInfo.colStart << "-" << asmFileInfo.colEnd << ")\n";
@@ -1340,6 +1364,66 @@ void AieDtraceCTWriter::writePlioReadWindowProbes(
           "AIE dtrace: pl_wts.json UC " + std::to_string(uc)
           + " does not match a control program with a PLIO clock counter.");
     }
+  }
+}
+
+void AieDtraceCTWriter::writeIfmGateProbeWrites(std::ofstream& ctFile, uint32_t line)
+{
+  auto hex32 = [](uint32_t value) {
+    std::stringstream ss;
+    ss << "0x" << std::hex << std::setfill('0') << std::setw(8) << value;
+    return ss.str();
+  };
+
+  const auto found = ifmGate.eventValueAfterLine.find(line);
+  const uint32_t threshold = (found != ifmGate.eventValueAfterLine.end())
+      ? found->second : IFM_GATE_EVENT_VALUE_NONE;
+
+  // Counter 2 is read above before it is reset. PERF_CNT_2 is low once counter 2 is 0
+  // and holds a nonzero threshold, which is when the hold can be cleared and re-armed.
+  ctFile << "    # IFM gate: reset counter 2, load the next PERF_CNT_2 threshold, re-arm\n";
+  ctFile << "    write_reg(" << formatAddress(ifmGate.tileAddress + CM_PERF_COUNTER0 + 8)
+         << ", " << hex32(0) << ")\n";
+  ctFile << "    write_reg(" << formatAddress(ifmGate.tileAddress + CM_PERF_COUNTER2_EVENT_VALUE)
+         << ", " << hex32(threshold) << ")\n";
+  ctFile << "    write_reg(" << formatAddress(ifmGate.tileAddress + CM_COMBO_EVENT_INPUTS)
+         << ", " << hex32(IFM_GATE_COMBO_INPUTS_CLEARED) << ")\n";
+  ctFile << "    write_reg(" << formatAddress(ifmGate.tileAddress + CM_COMBO_EVENT_INPUTS)
+         << ", " << hex32(IFM_GATE_COMBO_INPUTS_ARMED) << ")\n";
+}
+
+void AieDtraceCTWriter::reportIfmGateLineMatch(int ucNumber,
+                                               const std::vector<uint32_t>& probeLines)
+{
+  const std::set<uint32_t> probeSet(probeLines.begin(), probeLines.end());
+
+  std::stringstream unmatchedProbes;
+  size_t numUnmatchedProbes = 0;
+  for (const auto line : probeLines) {
+    if (ifmGate.eventValueAfterLine.count(line))
+      continue;
+    unmatchedProbes << (numUnmatchedProbes++ ? "," : "") << line;
+  }
+
+  std::stringstream unmatchedJson;
+  size_t numUnmatchedJson = 0;
+  for (const auto& entry : ifmGate.eventValueAfterLine) {
+    if (probeSet.count(entry.first))
+      continue;
+    unmatchedJson << (numUnmatchedJson++ ? "," : "") << entry.first;
+  }
+
+  if (numUnmatchedProbes > 0) {
+    xrt_core::message::send(severity_level::warning, "XRT",
+        "AIE dtrace: core_dma_running_cycles.json has no capture for UC "
+        + std::to_string(ucNumber) + " line(s) " + unmatchedProbes.str()
+        + "; the IFM gate stays open after those probes.");
+  }
+  if (numUnmatchedJson > 0) {
+    xrt_core::message::send(severity_level::warning, "XRT",
+        "AIE dtrace: core_dma_running_cycles.json asm_line(s) " + unmatchedJson.str()
+        + " are not SAVE_TIMESTAMPS lines of UC " + std::to_string(ucNumber)
+        + "; the JSON may come from a different control program.");
   }
 }
 
@@ -1678,13 +1762,13 @@ void AieDtraceCTWriter::appendComputeIoBoundConfig(
   const DmaTileSpec dmaTiles[] = {
     {1, 0, CORE_DMA_S2MM_0_PORT, true,
      MEM_DMA_S2MM_0_STREAM_STARVATION_EVENT, MEM_DMA_S2MM_0_MEMORY_BACKPRESSURE_EVENT,
-     "s2mm0", "stream_starvation", "memory_backpressure"},
+     "s2mm0", "stream_starvation", "memory_backpressure", true},
     {2, 1, CORE_DMA_S2MM_1_PORT, true,
      MEM_DMA_S2MM_1_STREAM_STARVATION_EVENT, MEM_DMA_S2MM_1_MEMORY_BACKPRESSURE_EVENT,
-     "s2mm1", "stream_starvation", "memory_backpressure"},
+     "s2mm1", "stream_starvation", "memory_backpressure", false},
     {3, 0, CORE_DMA_MM2S_0_PORT, false,
      MEM_DMA_MM2S_0_MEMORY_STARVATION_EVENT, MEM_DMA_MM2S_0_STREAM_BACKPRESSURE_EVENT,
-     "mm2s0", "memory_starvation", "stream_backpressure"}
+     "mm2s0", "memory_starvation", "stream_backpressure", false}
   };
 
   for (const auto& spec : dmaTiles) {
@@ -1700,16 +1784,22 @@ void AieDtraceCTWriter::appendComputeIoBoundConfig(
     const uint8_t dmaRow = static_cast<uint8_t>(coreRowStart + spec.rowOffset);
     const std::string prefix = spec.dmaName;
 
+    if (spec.gateLockStall)
+      buildIfmGateSchedule(dmaRow);
+    const bool gated = spec.gateLockStall && ifmGate.enabled;
+
     struct DmaCounterLayout {
       const char* module;
       uint8_t counterNumber;
       std::string eventType;
     };
 
+    // A gated tile's counter 2 is reset at every probe, so each reading covers one
+    // interval rather than the run so far.
     const DmaCounterLayout dmaLayout[] = {
       {"aie_memory", 0, prefix + "_lock_" + spec.comboNameB},
       {"aie_memory", 1, prefix + "_lock_" + spec.comboNameD},
-      {"aie",        2, prefix + "_running"}
+      {"aie",        2, prefix + (gated ? "_running_per_probe" : "_running")}
     };
 
     for (const auto& entry : dmaLayout) {
@@ -1733,6 +1823,44 @@ void AieDtraceCTWriter::appendComputeIoBoundConfig(
     auto dmaMemoryWrites = generateDmaTileMemoryConfig(COMPUTE_IO_CORE_COL, dmaRow, spec);
     beginWrites.insert(beginWrites.end(), dmaMemoryWrites.begin(), dmaMemoryWrites.end());
   }
+}
+
+void AieDtraceCTWriter::buildIfmGateSchedule(uint8_t row)
+{
+  ifmGate = IfmGateSchedule{};
+
+  const auto captures = xdp::aie::dtrace::parseCoreDmaRunningJson();
+  if (captures.empty())
+    return;
+
+  // A count of 0 has no defined PERF_CNT_2 behavior, so such an interval, like the
+  // one after the last probe, gets a threshold that is never reached.
+  auto threshold = [](uint64_t running) {
+    return (running == 0 || running >= IFM_GATE_EVENT_VALUE_NONE)
+        ? IFM_GATE_EVENT_VALUE_NONE : static_cast<uint32_t>(running);
+  };
+
+  // Each capture's count is for the interval that ends at its line, and counter 2 is
+  // reset at every probe, so a probe loads the count of the capture after it.
+  ifmGate.beginEventValue = threshold(captures.front().ifmRunning);
+  for (size_t k = 0; k < captures.size(); ++k) {
+    const uint32_t next = (k + 1 < captures.size())
+        ? threshold(captures[k + 1].ifmRunning) : IFM_GATE_EVENT_VALUE_NONE;
+    if (!ifmGate.eventValueAfterLine.emplace(captures[k].asmLine, next).second) {
+      xrt_core::message::send(severity_level::warning, "XRT",
+          "AIE dtrace: core_dma_running_cycles.json repeats asm_line "
+          + std::to_string(captures[k].asmLine) + "; the first entry is used.");
+    }
+  }
+
+  ifmGate.tileAddress = (static_cast<uint64_t>(COMPUTE_IO_CORE_COL) << columnShift) |
+                        (static_cast<uint64_t>(row) << rowShift);
+  ifmGate.enabled = true;
+
+  xrt_core::message::send(severity_level::info, "XRT",
+      "AIE dtrace: compute_io_bound gates the s2mm0 lock stall with "
+      + std::to_string(captures.size()) + " PERF_CNT_2 thresholds from "
+      "core_dma_running_cycles.json.");
 }
 
 //=============================================== L2-L2 transfers ================================================
@@ -1988,6 +2116,7 @@ bool AieDtraceCTWriter::generateCT(
 
   std::vector<CTCounterInfo> allCounters;
   std::vector<CTRegisterWrite> beginBlockWrites;
+  ifmGate = IfmGateSchedule{};
 
   // Both metric families can be emitted into the same CT file. Bandwidth counters live
   // on shim tiles (row 0); the core-tile metric sets live on the core and memory modules
@@ -2318,17 +2447,40 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generateDmaTileCoreConfig(
            + " (" + spec.dmaName + ")",
            PORT_SEL_SLOT0_MASK);
 
+  const bool gated = spec.gateLockStall && ifmGate.enabled;
+
+  if (gated) {
+    // Counter 2 is reset before the hold is armed, so a count left over from an earlier
+    // run cannot fire PERF_CNT_2 and close the gate early.
+    addWrite(CM_PERF_COUNTER0 + 8, 0, "Reset PerfCounter2 @ " + loc);
+    addWrite(CM_PERF_COUNTER2_EVENT_VALUE, ifmGate.beginEventValue,
+             "Performance_Counter2_Event_Value @ " + loc + " (PERF_CNT_2 threshold until the"
+             " first probe)");
+    addWrite(CM_COMBO_EVENT_CONTROL, IFM_GATE_COMBO_CONTROL,
+             "Combo_Event_Control @ " + loc + " (combo0 = A OR B, combo1 = C AND NOT D)");
+    // The hold may come up set, so it is cleared before it is armed.
+    addWrite(CM_COMBO_EVENT_INPUTS, IFM_GATE_COMBO_INPUTS_CLEARED,
+             "Combo_Event_Inputs @ " + loc + " (A = PERF_CNT_2, B = none, C = lock stall,"
+             " D = Combo_Event_0): clear the hold");
+    addWrite(CM_COMBO_EVENT_INPUTS, IFM_GATE_COMBO_INPUTS_ARMED,
+             "Combo_Event_Inputs @ " + loc + " (A = PERF_CNT_2, B = Combo_Event_0,"
+             " C = lock stall, D = Combo_Event_0): arm the hold");
+  }
+
   // A combo event can only combine events of one module, and the DMA events belong to
-  // the memory module, so the lock stall has to travel there as a broadcast.
-  addWrite(CM_EVENT_BROADCAST0 + 4 * LOCK_STALL_BCAST_CHANNEL, LOCK_STALL_EVENT,
+  // the memory module, so the lock stall has to travel there as a broadcast. A gated
+  // tile sends combo 1 instead, which drops to low from PERF_CNT_2 until the next probe.
+  addWrite(CM_EVENT_BROADCAST0 + 4 * LOCK_STALL_BCAST_CHANNEL,
+           gated ? CORE_COMBO_EVENT_1_EVENT : LOCK_STALL_EVENT,
            "Event_Broadcast" + std::to_string(LOCK_STALL_BCAST_CHANNEL) + " @ " + loc
-           + " = lock stall");
+           + (gated ? " = Combo_Event_1 (gated lock stall)" : " = lock stall"));
 
   appendBroadcastBlockConfig(CM_BCAST_BLOCK_BASE,
                              {{STALL_BCAST_CHANNELS, BCAST_DIR_EAST}},
                              loc, tileAddress, writes);
 
-  addWrite(CM_PERF_COUNTER0 + 8, 0, "Reset PerfCounter2 @ " + loc);
+  if (!gated)
+    addWrite(CM_PERF_COUNTER0 + 8, 0, "Reset PerfCounter2 @ " + loc);
 
   // Performance_Ctrl1: [6:0]=Cnt2_Start, [14:8]=Cnt2_Stop. Counter 3 is unused here.
   // Performance_Control0 is left alone here for the same reason as on the first tile.

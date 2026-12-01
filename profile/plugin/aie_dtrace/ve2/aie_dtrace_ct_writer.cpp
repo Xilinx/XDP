@@ -1709,9 +1709,7 @@ void AieDtraceCTWriter::appendComputeIoBoundConfig(
     const DmaCounterLayout dmaLayout[] = {
       {"aie_memory", 0, prefix + "_lock_" + spec.comboNameB},
       {"aie_memory", 1, prefix + "_lock_" + spec.comboNameD},
-      {"aie",        2, prefix + "_running"},
-      {"aie",        3, prefix + "_tlast_to_running"},
-      {"aie_memory", 2, prefix + "_tlast"}
+      {"aie",        2, prefix + "_running"}
     };
 
     for (const auto& entry : dmaLayout) {
@@ -2320,37 +2318,24 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generateDmaTileCoreConfig(
            + " (" + spec.dmaName + ")",
            PORT_SEL_SLOT0_MASK);
 
-  // Port_TLAST_0 is turned into a single-cycle rising edge before it is broadcast, so the
-  // memory module counts one per TLAST beat rather than per asserted cycle.
-  addWrite(CM_EDGE_DETECTION_CTRL,
-           (static_cast<uint32_t>(CORE_PORT_TLAST_0_EVENT) & 0x7F) | EDGE_DET0_RISING,
-           "Edge_Detection_event_control @ " + loc + " (event0 = Port_TLAST_0, rising)",
-           EDGE_DET0_MASK);
-
   // A combo event can only combine events of one module, and the DMA events belong to
   // the memory module, so the lock stall has to travel there as a broadcast.
   addWrite(CM_EVENT_BROADCAST0 + 4 * LOCK_STALL_BCAST_CHANNEL, LOCK_STALL_EVENT,
            "Event_Broadcast" + std::to_string(LOCK_STALL_BCAST_CHANNEL) + " @ " + loc
            + " = lock stall");
-  addWrite(CM_EVENT_BROADCAST0 + 4 * TLAST_BCAST_CHANNEL, CORE_EDGE_DETECTION_0_EVENT,
-           "Event_Broadcast" + std::to_string(TLAST_BCAST_CHANNEL) + " @ " + loc
-           + " = Edge_Detection_Event_0 (" + spec.dmaName + " TLAST)");
 
   appendBroadcastBlockConfig(CM_BCAST_BLOCK_BASE,
                              {{STALL_BCAST_CHANNELS, BCAST_DIR_EAST}},
                              loc, tileAddress, writes);
 
   addWrite(CM_PERF_COUNTER0 + 8, 0, "Reset PerfCounter2 @ " + loc);
-  addWrite(CM_PERF_COUNTER0 + 12, 0, "Reset PerfCounter3 @ " + loc);
 
-  // Performance_Ctrl1: [6:0]=Cnt2_Start, [14:8]=Cnt2_Stop, [22:16]=Cnt3_Start, [30:24]=Cnt3_Stop.
+  // Performance_Ctrl1: [6:0]=Cnt2_Start, [14:8]=Cnt2_Stop. Counter 3 is unused here.
   // Performance_Control0 is left alone here for the same reason as on the first tile.
   addWrite(CM_PERF_CTRL1,
-           counterEventPair(CORE_PORT_RUNNING_0_EVENT, 0)
-             | (static_cast<uint32_t>(CORE_PORT_TLAST_0_EVENT & 0x7F) << 16)
-             | (static_cast<uint32_t>(CORE_PORT_RUNNING_0_EVENT & 0x7F) << 24),
-           "PerfCtrl1 @ " + loc + " (ctr2 = Port_Running_0, ctr3 = Port_TLAST_0 to "
-           + "Port_Running_0, " + spec.dmaName + ")");
+           counterEventPair(CORE_PORT_RUNNING_0_EVENT, 0),
+           "PerfCtrl1 @ " + loc + " (ctr2 = Port_Running_0, " + spec.dmaName + ")",
+           CM_PERF_CTRL1_CTR2_MASK);
 
   return writes;
 }
@@ -2376,13 +2361,12 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generateDmaTileMemoryConfig(
   std::string loc = "memory (" + std::to_string(column) + "," + std::to_string(row) + ")";
   const std::string dma = spec.dmaName;
 
-  // The incoming lock stall and TLAST broadcasts are blocked in all four directions,
-  // which stops this module re-driving them without stopping it counting.
+  // The incoming lock stall broadcast is blocked in all four directions, which stops
+  // this module re-driving it without stopping it counting.
   appendBroadcastBlockConfig(MM_BCAST_BLOCK_BASE, {{STALL_BCAST_CHANNELS, -1}},
                              loc, tileAddress, writes);
 
-  const uint8_t lockEvent  = MEM_BROADCAST_0_EVENT + LOCK_STALL_BCAST_CHANNEL;
-  const uint8_t tlastEvent = MEM_BROADCAST_0_EVENT + TLAST_BCAST_CHANNEL;
+  const uint8_t lockEvent = MEM_BROADCAST_0_EVENT + LOCK_STALL_BCAST_CHANNEL;
 
   // Combo 0 pairs inputs A and B, combo 1 pairs C and D, so the broadcast lock stall is
   // fed in twice, once against each of the channel's DMA events.
@@ -2403,7 +2387,6 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generateDmaTileMemoryConfig(
 
   addWrite(MM_PERF_COUNTER0 + 0, 0, "Reset PerfCounter0 @ " + loc);
   addWrite(MM_PERF_COUNTER0 + 4, 0, "Reset PerfCounter1 @ " + loc);
-  addWrite(MM_PERF_COUNTER0 + 8, 0, "Reset PerfCounter2 @ " + loc);
 
   // Performance_Control0: [6:0]=Cnt0_Start, [14:8]=Cnt0_Stop, [22:16]=Cnt1_Start, [30:24]=Cnt1_Stop.
   addWrite(MM_PERF_CTRL0,
@@ -2412,13 +2395,6 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generateDmaTileMemoryConfig(
            "PerfCtrl0 @ " + loc + " (ctr0 = Combo_Event_0 lock stall & " + dma + " "
            + spec.comboNameB + ", ctr1 = Combo_Event_1 lock stall & " + dma + " "
            + spec.comboNameD + ")");
-
-  // Performance_Control2: [6:0]=Cnt2_Start, [14:8]=Cnt2_Stop. Counter 3 is unused here.
-  addWrite(MM_PERF_CTRL2,
-           counterEventPair(tlastEvent, 0),
-           "PerfCtrl2 @ " + loc + " (ctr2 = Broadcast"
-           + std::to_string(TLAST_BCAST_CHANNEL) + " " + dma + " TLAST)",
-           MM_PERF_CTRL2_CTR2_MASK);
 
   return writes;
 }

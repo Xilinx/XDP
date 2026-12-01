@@ -528,12 +528,10 @@ private:
    * @brief Generate the core module config for a compute_io_bound DMA tile
    *
    * Points stream switch monitor slot 0 at the spec's DMA port. Counter 2 counts the
-   * cycles Port_Running_0 is asserted (Start == Stop), and counter 3 the cycles from
-   * Port_TLAST_0 to the next Port_Running_0 (the gap between transfers). Edge detector 0
-   * turns Port_TLAST_0 into a one-cycle rising-edge event, which is broadcast to the
-   * memory module together with the lock stall; both broadcasts are blocked everywhere
-   * but east, the internal link to the memory module. Only Performance_Control1 is
-   * written, as on the first tile.
+   * cycles Port_Running_0 is asserted (Start == Stop). The lock stall is broadcast to the
+   * memory module, blocked everywhere but east, the internal link to the memory module.
+   * Only Performance_Control1 is written, as on the first tile, and with a mask that
+   * covers only counter 2's fields, so counter 3 is left unprogrammed.
    *
    * @param column Partition-relative core tile column
    * @param row Absolute core tile row
@@ -547,9 +545,8 @@ private:
    * @brief Generate the memory module config for a compute_io_bound DMA tile
    *
    * Counters 0 and 1 count combo 0 (broadcast lock stall AND the spec's event B) and
-   * combo 1 (broadcast lock stall AND event D), and counter 2 counts the broadcast TLAST
-   * edges, each with Start == Stop. Counter 3 is left unprogrammed: Performance_Control2
-   * is written with a mask that covers only counter 2's fields.
+   * combo 1 (broadcast lock stall AND event D), each with Start == Stop. Counters 2 and
+   * 3 are left unprogrammed: Performance_Control2 is not written.
    *
    * @param column Partition-relative core tile column
    * @param row Absolute core tile row
@@ -722,11 +719,6 @@ private:
       (1u << STREAM_STALL_BCAST_CHANNEL) | (1u << CASCADE_STALL_BCAST_CHANNEL)
     | (1u << LOCK_STALL_BCAST_CHANNEL)   | (1u << MEMORY_STALL_BCAST_CHANNEL);
 
-  // On the DMA tiles channel 14 carries the TLAST edge instead of the cascade stall. It
-  // must stay inside STALL_BCAST_CHANNELS so the same block config confines it.
-  static constexpr uint8_t  TLAST_BCAST_CHANNEL = 14;
-  static_assert((STALL_BCAST_CHANNELS >> TLAST_BCAST_CHANNEL) & 1u,
-                "TLAST_BCAST_CHANNEL must be blocked with the stall channels");
   static_assert((STALL_BCAST_CHANNELS >> LOCK_STALL_BCAST_CHANNEL) & 1u,
                 "LOCK_STALL_BCAST_CHANNEL must be blocked with the stall channels");
 
@@ -739,7 +731,7 @@ private:
   // compute_io_bound also programs one tile per watched DMA channel in the core rows
   // above the first (S2MM 0, S2MM 1 and MM2S 0 at row offsets 1, 2 and 3). Each pairs its
   // core's lock stall with two of that channel's DMA events, and measures the channel's
-  // Port_Running and Running-to-TLAST cycles and its TLAST count.
+  // Port_Running cycles.
 
   // aie2ps memory module DMA events (xaie_events_aie2ps.h), channel N at base + N.
   static constexpr uint8_t MEM_DMA_S2MM_0_STREAM_STARVATION_EVENT   = 35;
@@ -757,19 +749,11 @@ private:
   static constexpr uint32_t PORT_SEL_SLOT0_MASK  = 0x0000003F;
   static constexpr uint32_t PORT_SEL_MASTER_BIT  = 0x00000020;
 
-  // aie2ps core module events for monitor slot 0 and edge detector 0.
-  static constexpr uint8_t  CORE_PORT_RUNNING_0_EVENT   = 75;
-  static constexpr uint8_t  CORE_PORT_TLAST_0_EVENT     = 77;
-  static constexpr uint8_t  CORE_EDGE_DETECTION_0_EVENT = 13;
+  // aie2ps core module event for monitor slot 0.
+  static constexpr uint8_t  CORE_PORT_RUNNING_0_EVENT = 75;
 
-  // Edge_Detection_event_control: [6:0] event 0 source, bit 9 rising, bit 10 falling.
-  // The mask leaves edge detector 1 ([22:16], bits 25-26) untouched.
-  static constexpr uint64_t CM_EDGE_DETECTION_CTRL  = 0x00034408;
-  static constexpr uint32_t EDGE_DET0_MASK          = 0x0000067F;
-  static constexpr uint32_t EDGE_DET0_RISING        = 0x00000200;
-
-  // Performance_Control2 fields for memory module counter 2 only.
-  static constexpr uint32_t MM_PERF_CTRL2_CTR2_MASK = 0x00007F7F;
+  // Performance_Control1 fields for core module counter 2 only.
+  static constexpr uint32_t CM_PERF_CTRL1_CTR2_MASK = 0x00007F7F;
 
   // Combo_Event_Inputs packs four 7-bit event ids: A at 0, B at 8, C at 16, D at 24.
   // Combo_Event_Control holds one 2-bit op per combo, 8 bits apart, and 0 selects AND

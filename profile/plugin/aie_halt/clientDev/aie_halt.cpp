@@ -42,6 +42,19 @@ extern "C" {
 # pragma warning ( disable : 4244 )
 #endif
 
+namespace {
+
+// FNV-1a 32-bit. Performance counter 0 is a full 32-bit register.
+uint32_t fnv1a32(const std::string& text)
+{
+  uint32_t hash = 2166136261u;
+  for (unsigned char byte : text)
+    hash = (hash ^ byte) * 16777619u;
+  return hash;
+}
+
+} // namespace
+
 namespace xdp {
 
 
@@ -58,7 +71,7 @@ namespace xdp {
   {
   }
 
-  bool AIEHaltClientDevImpl::runHalt(void* hwCtxImpl, const std::string& /*userKernelName*/,
+  bool AIEHaltClientDevImpl::runHalt(void* hwCtxImpl, const std::string& userKernelName,
                                      uint32_t haltCount)
   {
     xrt_core::message::send(xrt_core::message::severity_level::debug, "XRT",
@@ -124,9 +137,13 @@ namespace xdp {
       break;
     }
 
+    const uint32_t kernelHash = fnv1a32(userKernelName);
     std::stringstream msg;
     msg << " Set AIE Core breakpoints at Lock Acquire Req and Lock Stall falling edge, Start col "
         << startCol << ", Num col " << numCols
+        << ", kernel hash 0x" << std::hex << kernelHash
+        << " for '" << userKernelName << "'"
+        << std::dec
         << ", halt count " << haltCount << std::endl;
     xrt_core::message::send(xrt_core::message::severity_level::info, "XRT", msg.str());
 
@@ -149,7 +166,8 @@ namespace xdp {
         auto tileOffset = XAie_GetTileAddr(&aieDevInst, r, c);
         XAie_Write32(&aieDevInst, tileOffset + XAIEMLGBL_CORE_MODULE_EDGE_DETECTION_EVENT_CONTROL, edgeCtrl);
         XAie_Write32(&aieDevInst, tileOffset + XAIEMLGBL_CORE_MODULE_DEBUG_CONTROL1, dbgCtrl);
-        // Counter 1 keeps this context's halt count.
+        // Counter 0 is the kernel-name hash. Counter 1 keeps this context's halt count.
+        XAie_Write32(&aieDevInst, tileOffset + XAIEMLGBL_CORE_MODULE_PERFORMANCE_COUNTER0, kernelHash);
         XAie_Write32(&aieDevInst, tileOffset + XAIEMLGBL_CORE_MODULE_PERFORMANCE_COUNTER1, haltCount);
       }
     }

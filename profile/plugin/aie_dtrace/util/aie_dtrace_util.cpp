@@ -245,7 +245,7 @@ namespace xdp::aie::dtrace {
     if (!std::filesystem::exists(jsonPath, ec)) {
       xrt_core::message::send(severity_level::warning, "XRT",
           "AIE dtrace: core DMA running cycles file not found: " + jsonPath.string()
-          + "; the IFM lock stall is not gated.");
+          + "; the core DMA lock stalls are not gated.");
       return captures;
     }
 
@@ -276,9 +276,12 @@ namespace xdp::aie::dtrace {
       }
       CoreDmaRunningCapture capture;
       capture.asmLine = static_cast<uint32_t>(*line);
-      auto running = node.get_optional<int64_t>("IFM_running");
-      if (running && *running > 0)
-        capture.ifmRunning = static_cast<uint64_t>(*running);
+      auto running = [&](const char* key) -> uint64_t {
+        auto value = node.get_optional<int64_t>(key);
+        return (value && *value > 0) ? static_cast<uint64_t>(*value) : 0;
+      };
+      capture.ifmRunning = running("IFM_running");
+      capture.wtsRunning = running("WTS_running");
       captures.push_back(capture);
     }
 

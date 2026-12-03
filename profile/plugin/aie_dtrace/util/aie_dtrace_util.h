@@ -44,18 +44,20 @@ namespace xdp::aie::dtrace {
   std::map<int, std::vector<PlWtsProbe>> parsePlWtsJson();
 
   // One capture of core_dma_running_cycles.json: the SAVE_TIMESTAMPS asm line and
-  // the IFM (S2MM 0) and WTS (S2MM 1) Port_Running cycles in the interval that ends
-  // at that line.
+  // the IFM (S2MM 0), WTS (S2MM 1) and OFM (MM2S 0) Port_Running cycles in the
+  // interval that ends at that line.
   struct CoreDmaRunningCapture {
     uint32_t asmLine = 0;
     uint64_t ifmRunning = 0;
     uint64_t wtsRunning = 0;
+    uint64_t ofmRunning = 0;
   };
 
   // Parse core_dma_running_cycles.json from the current working directory and
   // return its "captures" array in file order. A missing or malformed file logs a
   // warning and returns an empty list; a capture without an integer asm_line is
-  // dropped with a warning, and a missing IFM_running or WTS_running is kept as 0.
+  // dropped with a warning, and a missing IFM_running, WTS_running or OFM_running is
+  // kept as 0.
   std::vector<CoreDmaRunningCapture> parseCoreDmaRunningJson();
 
   // AIE2PS shim stream-switch port index for a south<channel> PLIO port.

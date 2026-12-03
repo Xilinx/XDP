@@ -282,6 +282,7 @@ namespace xdp::aie::dtrace {
       };
       capture.ifmRunning = running("IFM_running");
       capture.wtsRunning = running("WTS_running");
+      capture.ofmRunning = running("OFM_running");
       captures.push_back(capture);
     }
 

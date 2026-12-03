@@ -778,9 +778,8 @@ private:
   // compute_io_bound also programs one tile per watched DMA channel in the core rows
   // above the first (S2MM 0, S2MM 1 and MM2S 0 at row offsets 1, 2 and 3). Each pairs its
   // core's lock stall with two of that channel's DMA events, and measures the channel's
-  // Port_Running cycles. When core_dma_running_cycles.json is present, the S2MM 0 and
-  // S2MM 1 tiles pair a gated lock stall instead, and their counter 2 is reset at every
-  // probe.
+  // Port_Running cycles. When core_dma_running_cycles.json is present, all three tiles
+  // pair a gated lock stall instead, and their counter 2 is reset at every probe.
 
   // aie2ps memory module DMA events (xaie_events_aie2ps.h), channel N at base + N.
   static constexpr uint8_t MEM_DMA_S2MM_0_STREAM_STARVATION_EVENT   = 35;
@@ -804,7 +803,7 @@ private:
   // Performance_Control1 fields for core module counter 2 only.
   static constexpr uint32_t CM_PERF_CTRL1_CTR2_MASK = 0x00007F7F;
 
-  // Gated lock stall on the S2MM DMA tiles. Core combo 0 = PERF_CNT_2 OR combo 0
+  // Gated lock stall on the DMA tiles. Core combo 0 = PERF_CNT_2 OR combo 0
   // itself, so once PERF_CNT_2 fires it holds high until B is cleared. Core combo 1 =
   // lock stall AND NOT combo 0, and that is what is broadcast in place of the raw lock
   // stall. The hold relies on combo outputs being registered, which is not confirmed on

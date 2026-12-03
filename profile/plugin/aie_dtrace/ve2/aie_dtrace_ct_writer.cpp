@@ -1782,7 +1782,7 @@ void AieDtraceCTWriter::appendComputeIoBoundConfig(
      "s2mm1", "stream_starvation", "memory_backpressure", &Capture::wtsRunning},
     {3, 0, CORE_DMA_MM2S_0_PORT, false,
      MEM_DMA_MM2S_0_MEMORY_STARVATION_EVENT, MEM_DMA_MM2S_0_STREAM_BACKPRESSURE_EVENT,
-     "mm2s0", "memory_starvation", "stream_backpressure", nullptr}
+     "mm2s0", "memory_starvation", "stream_backpressure", &Capture::ofmRunning}
   };
 
   const std::vector<Capture> captures = xdp::aie::dtrace::parseCoreDmaRunningJson();

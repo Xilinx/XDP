@@ -158,10 +158,10 @@ namespace xdp::profiling_runtime_config {
     {
       std::vector<profile_run_t> runs;
 
-      if (name != "compute_io_bound") {
+      if (name != "compute_io_bound" && name != "detailed_compute_io_bound") {
         warn("Unknown super metric set 'profiling_runtime_config.control_instrumentation."
-             "profile_runs=" + name + "'. Supported: compute_io_bound. "
-             "No profile runs configured.");
+             "profile_runs=" + name + "'. Supported: compute_io_bound, "
+             "detailed_compute_io_bound. No profile runs configured.");
         return runs;
       }
 
@@ -171,7 +171,7 @@ namespace xdp::profiling_runtime_config {
       // five inferences. An explicit profile_runs list is not capped.
       constexpr size_t max_super_metric_set_inferences = 5;
       runs.resize(max_super_metric_set_inferences);
-      runs[0].aie_tile = "compute_io_bound";
+      runs[0].aie_tile = name;
       runs[1].interface_tile = "detailed_ddr_read_bandwidth:0";
       runs[2].interface_tile = "detailed_ddr_read_bandwidth:1";
       runs[3].interface_tile = "detailed_ddr_write_bandwidth:0";

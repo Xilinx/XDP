@@ -33,7 +33,8 @@ namespace xdp {
 
   static const std::set<std::string>& coreMetricSets()
   {
-    static const std::set<std::string> metrics = {"compute_io_bound", "off"};
+    static const std::set<std::string> metrics = {
+      "compute_io_bound", "detailed_compute_io_bound", "off"};
     return metrics;
   }
 
@@ -576,7 +577,8 @@ namespace xdp {
       if (!isCoreMetricSet(metricSet)) {
         xrt_core::message::send(severity_level::warning, "XRT",
             "AIE dtrace: " + scope + ".aie_tile='" + *run.aie_tile
-            + "' is not a known core (aie) tile metric set. Supported: compute_io_bound, off.");
+            + "' is not a known core (aie) tile metric set. Supported: compute_io_bound, "
+            "detailed_compute_io_bound, off.");
       }
       else if (metricSet != "off") {
         selection.coreMetricSet = metricSet;
@@ -977,7 +979,8 @@ namespace xdp {
     if (metricSet.empty()) {
       xrt_core::message::send(severity_level::warning, "XRT",
           "AIE dtrace: no valid core (aie) tile metric set found in "
-          "tile_based_aie_metrics. Supported: compute_io_bound, off.");
+          "tile_based_aie_metrics. Supported: compute_io_bound, detailed_compute_io_bound, "
+          "off.");
       return;
     }
 

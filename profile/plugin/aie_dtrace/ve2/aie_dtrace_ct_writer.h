@@ -111,7 +111,7 @@ struct BroadcastChannelGroup {
 };
 
 /**
- * @brief One compute_io_bound DMA tile: the DMA channel it watches and its counter names
+ * @brief One detailed_compute_io_bound DMA tile: the DMA channel it watches and its counter names
  *
  * Each such tile watches one of its own DMA channels through core stream switch monitor
  * slot 0, and pairs the core's lock stall with two of that channel's memory module DMA
@@ -133,7 +133,7 @@ struct DmaTileSpec {
 };
 
 /**
- * @brief PERF_CNT_2 thresholds for the gated lock stall of one compute_io_bound DMA tile
+ * @brief PERF_CNT_2 thresholds for the gated lock stall of one detailed_compute_io_bound DMA tile
  *
  * Loaded from core_dma_running_cycles.json. Each value is the channel's Port_Running count
  * of the interval that starts at a probe (or at the begin block); 0xFFFFFFFF stands for an
@@ -465,12 +465,43 @@ private:
                                     const std::vector<uint32_t>& probeLines);
 
   /**
-   * @brief Append the compute_io_bound counters and begin-block writes
+   * @brief Append the stall tile shared by compute_io_bound and detailed_compute_io_bound
+   *
+   * The first core row: total cycles and group stall on the core module, and the four
+   * individual stalls on the memory module.
+   *
+   * @param metricSet Label for the counters (compute_io_bound or detailed_compute_io_bound)
    * @param counters [in,out] Accumulated counter list
    * @param beginWrites [in,out] Accumulated begin-block register writes
    */
-  void appendComputeIoBoundConfig(std::vector<CTCounterInfo>& counters,
-      std::vector<CTRegisterWrite>& beginWrites);
+  void appendComputeStallTileConfig(const std::string& metricSet,
+      std::vector<CTCounterInfo>& counters, std::vector<CTRegisterWrite>& beginWrites);
+
+  /**
+   * @brief Append the compute_io_bound lock correlation tile, one core row above the first
+   *
+   * Pairs that tile's lock stall with S2MM channel 0 and 1 starvation on the memory module
+   * and with their memory backpressure on the core module.
+   *
+   * @param metricSet Label for the counters
+   * @param counters [in,out] Accumulated counter list
+   * @param beginWrites [in,out] Accumulated begin-block register writes
+   */
+  void appendLockStarvationTileConfig(const std::string& metricSet,
+      std::vector<CTCounterInfo>& counters, std::vector<CTRegisterWrite>& beginWrites);
+
+  /**
+   * @brief Append the detailed_compute_io_bound DMA tiles, one per watched DMA channel
+   *
+   * S2MM 0, S2MM 1 and MM2S 0 at core row offsets 1, 2 and 3, each gated by PERF_CNT_2
+   * when core_dma_running_cycles.json is present.
+   *
+   * @param metricSet Label for the counters
+   * @param counters [in,out] Accumulated counter list
+   * @param beginWrites [in,out] Accumulated begin-block register writes
+   */
+  void appendDmaTilesConfig(const std::string& metricSet,
+      std::vector<CTCounterInfo>& counters, std::vector<CTRegisterWrite>& beginWrites);
 
   /**
    * @brief Append memtile L2-L2 counters and begin-block writes from design points
@@ -573,7 +604,40 @@ private:
       const std::vector<uint8_t>& rows, const std::string& metricSet, uint8_t channel);
 
   /**
-   * @brief Generate the core module config for a compute_io_bound DMA tile
+   * @brief Generate the core module config for the compute_io_bound lock correlation tile
+   *
+   * Drives the core's lock stall onto a broadcast channel and confines it to the tile, so
+   * the memory module can combine it with its own DMA starvation events. Counters 2 and 3
+   * then count the other half of the correlation locally: the lock stall ANDed with each
+   * S2MM channel's memory backpressure, arriving from the memory module as broadcasts.
+   * Both use Start == Stop so each accumulates the cycles its combo is asserted. This
+   * module hosts the backpressure pair because the memory module's two combos are both
+   * spent on the starvation pair.
+   *
+   * @param column Partition-relative core tile column
+   * @param row Absolute core tile row
+   * @return Vector of register writes for the begin block
+   */
+  std::vector<CTRegisterWrite> generateLockStarvationCoreConfig(uint8_t column, uint8_t row);
+
+  /**
+   * @brief Generate the memory module config for the compute_io_bound lock correlation tile
+   *
+   * Counters 0 and 1 count two combo events: the broadcast lock stall ANDed with S2MM
+   * channel 0 starvation, and the same ANDed with S2MM channel 1 starvation. Each counter
+   * uses Start == Stop so it accumulates the cycles its combo is asserted. Counters 2 and
+   * 3 are left unprogrammed. This module also drives each S2MM channel's memory
+   * backpressure onto a broadcast channel for the core module to pair with the same lock
+   * stall.
+   *
+   * @param column Partition-relative core tile column
+   * @param row Absolute core tile row
+   * @return Vector of register writes for the begin block
+   */
+  std::vector<CTRegisterWrite> generateLockStarvationMemoryConfig(uint8_t column, uint8_t row);
+
+  /**
+   * @brief Generate the core module config for a detailed_compute_io_bound DMA tile
    *
    * Points stream switch monitor slot 0 at the spec's DMA port. Counter 2 counts the
    * cycles Port_Running_0 is asserted (Start == Stop). The lock stall is broadcast to the
@@ -596,7 +660,7 @@ private:
                                                          const DmaTileSpec& spec);
 
   /**
-   * @brief Generate the memory module config for a compute_io_bound DMA tile
+   * @brief Generate the memory module config for a detailed_compute_io_bound DMA tile
    *
    * Counters 0 and 1 count combo 0 (broadcast lock stall AND the spec's event B) and
    * combo 1 (broadcast lock stall AND event D), each with Start == Stop. Counters 2 and
@@ -729,7 +793,7 @@ private:
   uint8_t coreRowStart;       // Absolute row of the first AIE core row (aie_tile_row_start)
   uint8_t coreNumRows;        // Number of AIE core rows (aie_tile_num_rows)
   uint8_t partitionStartCol;  // Absolute start column of the hw_context partition
-  std::vector<LockStallGate> lockStallGates;  // Set by appendComputeIoBoundConfig; read by the probe writer
+  std::vector<LockStallGate> lockStallGates;  // Set by appendDmaTilesConfig; read by the probe writer
 
   // Base offsets by module type
   static constexpr uint64_t CORE_MODULE_BASE_OFFSET   = 0x00037520;
@@ -809,24 +873,45 @@ private:
   static constexpr uint8_t  LOCK_STALL_BCAST_CHANNEL    = 13;
   static constexpr uint8_t  MEMORY_STALL_BCAST_CHANNEL  = 12;
 
+  // Broadcast channels carrying the two S2MM memory backpressure events the other way,
+  // from the memory module to the core module, on the compute_io_bound lock correlation
+  // tile. They continue the block above so this metric owns a contiguous 10-15, clear of
+  // the driver's channels and of the fixed 6-9 the aie_trace windowed-trace and
+  // core-to-memory networks use.
+  static constexpr uint8_t  S2MM_BP_CH0_BCAST_CHANNEL = 11;
+  static constexpr uint8_t  S2MM_BP_CH1_BCAST_CHANNEL = 10;
+
+  // The two directions are blocked independently, so each carries its own channel mask.
   static constexpr uint32_t STALL_BCAST_CHANNELS =
       (1u << STREAM_STALL_BCAST_CHANNEL) | (1u << CASCADE_STALL_BCAST_CHANNEL)
     | (1u << LOCK_STALL_BCAST_CHANNEL)   | (1u << MEMORY_STALL_BCAST_CHANNEL);
+  static constexpr uint32_t S2MM_BP_BCAST_CHANNELS =
+      (1u << S2MM_BP_CH0_BCAST_CHANNEL) | (1u << S2MM_BP_CH1_BCAST_CHANNEL);
 
   static_assert((STALL_BCAST_CHANNELS >> LOCK_STALL_BCAST_CHANNEL) & 1u,
                 "LOCK_STALL_BCAST_CHANNEL must be blocked with the stall channels");
+  static_assert((STALL_BCAST_CHANNELS & S2MM_BP_BCAST_CHANNELS) == 0,
+                "the backpressure channels are blocked apart from the stall channels");
 
-  // compute_io_bound uses a single tile: core module counters 2 and 3 for total
+  // The first compute_io_bound tile uses core module counters 2 and 3 for total
   // execution cycles and group stall, memory module counters 0-3 for the four
   // individual stalls arriving as broadcasts. Only registers this metric fully owns are
   // written, so no counter shares a control register with another owner.
   static constexpr uint8_t COMPUTE_IO_CORE_COL = 0;
 
-  // compute_io_bound also programs one tile per watched DMA channel in the core rows
-  // above the first (S2MM 0, S2MM 1 and MM2S 0 at row offsets 1, 2 and 3). Each pairs its
-  // core's lock stall with two of that channel's DMA events, and measures the channel's
-  // Port_Running cycles. When core_dma_running_cycles.json is present, all three tiles
-  // pair a gated lock stall instead, and their counter 2 is reset at every probe.
+  // compute_io_bound also programs a second tile, one core row above the first, which
+  // pairs the core's lock stall with each S2MM channel's starvation on its memory module
+  // counters, and with each channel's memory backpressure on its core module counters.
+  // Channel 0 carries the IFM and channel 1 the weights, so the counters say which input
+  // the core was waiting on, and whether that input was late from the stream (starvation)
+  // or arrived but could not be written into local memory (backpressure).
+  static constexpr uint8_t LOCK_STARVATION_ROW_OFFSET = 1;
+
+  // detailed_compute_io_bound instead programs one tile per watched DMA channel in the
+  // core rows above the first (S2MM 0, S2MM 1 and MM2S 0 at row offsets 1, 2 and 3). Each
+  // pairs its core's lock stall with two of that channel's DMA events, and measures the
+  // channel's Port_Running cycles. When core_dma_running_cycles.json is present, all three
+  // tiles pair a gated lock stall instead, and their counter 2 is reset at every probe.
 
   // aie2ps memory module DMA events (xaie_events_aie2ps.h), channel N at base + N.
   static constexpr uint8_t MEM_DMA_S2MM_0_STREAM_STARVATION_EVENT   = 35;

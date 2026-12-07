@@ -90,6 +90,30 @@ extendLastUcToMaxConfiguredColumn(std::vector<ASMFileInfo>& asmFileInfoList,
     last.colEnd = std::max(last.colEnd, maxCfgCol);
 }
 
+// Settings that list columns can name ones left of the design. Those are skipped, and
+// one message lists them so the setting can be corrected.
+void
+warnColumnsLeftOfDesign(const std::string& setting, std::vector<uint8_t> columns,
+                        uint8_t designStartCol)
+{
+  if (columns.empty())
+    return;
+
+  std::sort(columns.begin(), columns.end());
+  columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+
+  std::stringstream msg;
+  msg << "AIE dtrace: " << setting << " names column" << (columns.size() > 1 ? "s" : "");
+  const char* sep = " ";
+  for (const auto column : columns) {
+    msg << sep << static_cast<int>(column);
+    sep = ", ";
+  }
+  msg << ", left of the design's first column " << static_cast<int>(designStartCol)
+      << ". Skipping " << (columns.size() > 1 ? "them" : "it") << ".";
+  xrt_core::message::send(xrt_core::message::severity_level::warning, "XRT", msg.str());
+}
+
 } // namespace
 
 using severity_level = xrt_core::message::severity_level;
@@ -98,7 +122,8 @@ namespace fs = std::filesystem;
 AieDtraceCTWriter::AieDtraceCTWriter(VPDatabase* database,
                                        std::shared_ptr<AieDtraceMetadata> metadata,
                                        uint64_t deviceId,
-                                       uint8_t startCol)
+                                       uint8_t startCol,
+                                       uint8_t designStart)
     : db(database)
     , metadata(metadata)
     , deviceId(deviceId)
@@ -107,6 +132,7 @@ AieDtraceCTWriter::AieDtraceCTWriter(VPDatabase* database,
     , coreRowStart(0)
     , coreAvailableRows(0)
     , partitionStartCol(startCol)
+    , designStartCol(designStart)
 {
   auto config = metadata->getAIEConfigMetadata();
   columnShift = config.column_shift;
@@ -725,14 +751,14 @@ std::vector<uint8_t> AieDtraceCTWriter::getShimTileColumns(void* hwctx)
 
     const uint8_t numCols = static_cast<uint8_t>(partition.numCols);
 
-    // Return relative columns (0, 1, 2, ...) for hardware configuration
-    for (uint8_t i = 0; i < numCols; ++i) {
+    // Relative columns from the design's first column to the end of the partition
+    for (uint8_t i = designStartCol; i < numCols; ++i) {
       columns.push_back(i);
     }
 
     std::stringstream msg;
-    msg << "AIE dtrace: Found " << static_cast<int>(numCols) << " shim columns (relative: 0-"
-        << static_cast<int>(numCols - 1) << ")";
+    msg << "AIE dtrace: Found " << columns.size() << " shim columns (relative: "
+        << static_cast<int>(designStartCol) << "-" << static_cast<int>(numCols - 1) << ")";
     xrt_core::message::send(severity_level::debug, "XRT", msg.str());
   }
   catch (const std::exception& e) {
@@ -1744,11 +1770,16 @@ bool AieDtraceCTWriter::appendPlioBandwidthConfig(
   }
 
   bool appended = false;
+  std::vector<uint8_t> skippedColumns;
 
   for (const auto& [col, channels] : *plioChannels) {
     // plip_info.json columns are absolute; the CT file uses partition-relative columns.
     uint8_t relCol = (col >= partitionStartCol)
                    ? static_cast<uint8_t>(col - partitionStartCol) : col;
+    if (relCol < designStartCol) {
+      skippedColumns.push_back(relCol);
+      continue;
+    }
 
     // Metadata only stores channels that are actually declared for this column, so
     // there is no invented fallback here; just honor the configured (capped) set.
@@ -1785,13 +1816,15 @@ bool AieDtraceCTWriter::appendPlioBandwidthConfig(
     appended = true;
   }
 
+  warnColumnsLeftOfDesign("plip_info.json (" + metricSet + ")", skippedColumns, designStartCol);
   return appended;
 }
 
 void AieDtraceCTWriter::appendComputeStallTileConfig(const std::string& metricSet,
     std::vector<CTCounterInfo>& counters, std::vector<CTRegisterWrite>& beginWrites)
 {
-  // The first tile uses both modules: only control registers it fully owns are written,
+  // The first tile sits in the design's first column, where the first control program
+  // reads it. It uses both modules: only control registers it fully owns are written,
   // which limits the core module to counters 2 and 3 (Performance_Control1); the four
   // individual stalls are broadcast to the memory module, whose counters 0-3 are all free
   // on AIE tiles. The listing/metadata use relative core rows, so the first core row's
@@ -1815,12 +1848,12 @@ void AieDtraceCTWriter::appendComputeStallTileConfig(const std::string& metricSe
 
   for (const auto& entry : layout) {
     CTCounterInfo info;
-    info.column = COMPUTE_IO_CORE_COL;
+    info.column = designStartCol;
     info.row = row;
     info.counterNumber = entry.counterNumber;
     info.channel = 0;
     info.module = entry.module;
-    info.address = calculateCounterAddress(COMPUTE_IO_CORE_COL, row,
+    info.address = calculateCounterAddress(designStartCol, row,
                                            entry.counterNumber, entry.module);
     info.metricSet = metricSet;
     info.portDirection = "";
@@ -1828,10 +1861,10 @@ void AieDtraceCTWriter::appendComputeStallTileConfig(const std::string& metricSe
     counters.push_back(info);
   }
 
-  auto coreWrites = generateComputeCoreConfig(COMPUTE_IO_CORE_COL, row);
+  auto coreWrites = generateComputeCoreConfig(designStartCol, row);
   beginWrites.insert(beginWrites.end(), coreWrites.begin(), coreWrites.end());
 
-  auto memoryWrites = generateComputeMemoryConfig(COMPUTE_IO_CORE_COL, row);
+  auto memoryWrites = generateComputeMemoryConfig(designStartCol, row);
   beginWrites.insert(beginWrites.end(), memoryWrites.begin(), memoryWrites.end());
 }
 
@@ -1862,12 +1895,12 @@ void AieDtraceCTWriter::appendLockStarvationTileConfig(const std::string& metric
 
   for (const auto& entry : lockCorrelationLayout) {
     CTCounterInfo info;
-    info.column = COMPUTE_IO_CORE_COL;
+    info.column = designStartCol;
     info.row = lockStarvationRow;
     info.counterNumber = entry.counterNumber;
     info.channel = entry.channel;
     info.module = entry.module;
-    info.address = calculateCounterAddress(COMPUTE_IO_CORE_COL, lockStarvationRow,
+    info.address = calculateCounterAddress(designStartCol, lockStarvationRow,
                                            entry.counterNumber, entry.module);
     info.metricSet = metricSet;
     info.portDirection = "";
@@ -1876,12 +1909,12 @@ void AieDtraceCTWriter::appendLockStarvationTileConfig(const std::string& metric
   }
 
   auto lockStarvationCoreWrites =
-      generateLockStarvationCoreConfig(COMPUTE_IO_CORE_COL, lockStarvationRow);
+      generateLockStarvationCoreConfig(designStartCol, lockStarvationRow);
   beginWrites.insert(beginWrites.end(),
                      lockStarvationCoreWrites.begin(), lockStarvationCoreWrites.end());
 
   auto lockStarvationMemoryWrites =
-      generateLockStarvationMemoryConfig(COMPUTE_IO_CORE_COL, lockStarvationRow);
+      generateLockStarvationMemoryConfig(designStartCol, lockStarvationRow);
   beginWrites.insert(beginWrites.end(),
                      lockStarvationMemoryWrites.begin(), lockStarvationMemoryWrites.end());
 }
@@ -1941,12 +1974,12 @@ void AieDtraceCTWriter::appendDmaTilesConfig(const std::string& metricSet,
 
     for (const auto& entry : dmaLayout) {
       CTCounterInfo info;
-      info.column = COMPUTE_IO_CORE_COL;
+      info.column = designStartCol;
       info.row = dmaRow;
       info.counterNumber = entry.counterNumber;
       info.channel = spec.dmaChannel;
       info.module = entry.module;
-      info.address = calculateCounterAddress(COMPUTE_IO_CORE_COL, dmaRow,
+      info.address = calculateCounterAddress(designStartCol, dmaRow,
                                              entry.counterNumber, entry.module);
       info.metricSet = metricSet;
       info.portDirection = "";
@@ -1954,10 +1987,10 @@ void AieDtraceCTWriter::appendDmaTilesConfig(const std::string& metricSet,
       counters.push_back(info);
     }
 
-    auto dmaCoreWrites = generateDmaTileCoreConfig(COMPUTE_IO_CORE_COL, dmaRow, spec);
+    auto dmaCoreWrites = generateDmaTileCoreConfig(designStartCol, dmaRow, spec);
     beginWrites.insert(beginWrites.end(), dmaCoreWrites.begin(), dmaCoreWrites.end());
 
-    auto dmaMemoryWrites = generateDmaTileMemoryConfig(COMPUTE_IO_CORE_COL, dmaRow, spec);
+    auto dmaMemoryWrites = generateDmaTileMemoryConfig(designStartCol, dmaRow, spec);
     beginWrites.insert(beginWrites.end(), dmaMemoryWrites.begin(), dmaMemoryWrites.end());
   }
 }
@@ -1969,7 +2002,7 @@ LockStallGate AieDtraceCTWriter::buildLockStallGate(
 {
   LockStallGate gate;
   gate.dmaName = dmaName;
-  gate.tileAddress = (static_cast<uint64_t>(COMPUTE_IO_CORE_COL) << columnShift) |
+  gate.tileAddress = (static_cast<uint64_t>(designStartCol) << columnShift) |
                      (static_cast<uint64_t>(row) << rowShift);
 
   // A count of 0 has no defined PERF_CNT_2 behavior, so such an interval, like the
@@ -2031,18 +2064,31 @@ void AieDtraceCTWriter::appendL2L2Config(
     return;
 
   const uint32_t numCols = partition.numCols;
-  const auto instrumentPoints = aie::dtrace::parseL2L2DesignPoints(
+  auto instrumentPoints = aie::dtrace::parseL2L2DesignPoints(
       profiling_runtime_config::resolveMemoryTileInputPorts());
+
+  std::vector<uint8_t> skippedColumns;
+  instrumentPoints.erase(
+      std::remove_if(instrumentPoints.begin(), instrumentPoints.end(),
+          [this, &skippedColumns](const aie::dtrace::L2L2InstrumentPoint& point) {
+            if (point.column >= designStartCol)
+              return false;
+            skippedColumns.push_back(point.column);
+            return true;
+          }),
+      instrumentPoints.end());
+  warnColumnsLeftOfDesign("memory_tile_input_ports", skippedColumns, designStartCol);
+
   if (instrumentPoints.empty())
     return;
 
   auto counterPoints = aie::dtrace::getL2L2CounterPoints(numCols, instrumentPoints);
   if (counterPoints.size() != instrumentPoints.size() * 2) {
     std::stringstream l2Msg;
-    l2Msg << "AIE dtrace: L2-L2 design points are invalid for this partition (start_col="
+    l2Msg << "AIE dtrace: L2-L2 design points are invalid for this partition (partition start_col="
           << static_cast<int>(partitionStartCol) << ", num_cols=" << numCols
           << "). Check memory_tile_input_ports {column,row:dstPort} entries: column is "
-          << "partition-relative (0 .. num_cols-1; 0 = start_col), max "
+          << "partition-relative (0 .. num_cols-1; 0 = partition start_col), max "
           << static_cast<int>(aie::dtrace::L2L2_MAX_DST_PATHS_PER_COLUMN)
           << "). Skipping L2-L2 CT append.";
     xrt_core::message::send(severity_level::warning, "XRT", l2Msg.str());
@@ -2075,7 +2121,7 @@ void AieDtraceCTWriter::appendL2L2Config(
 
   std::stringstream l2Msg;
   l2Msg << "AIE dtrace: Appending " << counterPoints.size()
-        << " inter-stamp memtile L2-L2 counters to CT (start_col="
+        << " inter-stamp memtile L2-L2 counters to CT (partition start_col="
         << static_cast<int>(partitionStartCol) << ", num_cols=" << numCols << ")";
   xrt_core::message::send(severity_level::info, "XRT", l2Msg.str());
 }
@@ -2086,12 +2132,24 @@ bool AieDtraceCTWriter::appendMemTileConfig(
     const std::vector<uint8_t>& requestedColumns,
     std::vector<CTCounterInfo>& counters, std::vector<CTRegisterWrite>& beginWrites)
 {
-  // An empty list means every mem tile column. Those occupy the same columns
-  // as the shim tiles, so the partition column discovery is shared. The list
+  // An empty list means every mem tile column the design occupies. Those are the
+  // same columns as the shim tiles, so the column discovery is shared. The list
   // comes from this inference's selection: the shared config map only describes
   // the first inference.
-  const std::vector<uint8_t> columns = requestedColumns.empty()
-      ? getShimTileColumns(hwctx) : requestedColumns;
+  std::vector<uint8_t> columns;
+  if (requestedColumns.empty()) {
+    columns = getShimTileColumns(hwctx);
+  }
+  else {
+    std::vector<uint8_t> skippedColumns;
+    for (const auto column : requestedColumns) {
+      if (column < designStartCol)
+        skippedColumns.push_back(column);
+      else
+        columns.push_back(column);
+    }
+    warnColumnsLeftOfDesign("mem tile metric " + metricSet, skippedColumns, designStartCol);
+  }
 
   if (columns.empty()) {
     xrt_core::message::send(severity_level::warning, "XRT",
@@ -2160,12 +2218,23 @@ void AieDtraceCTWriter::appendMemoryConflictsConfig(
 
   const auto parsedTiles = aie::dtrace::parseMemoryConflictPoints(
       profiling_runtime_config::resolveMemoryTileConflictPoints());
-  auto tiles = aie::dtrace::filterMemoryConflictTiles(numCols, validMemRows, parsedTiles);
+
+  std::vector<uint8_t> skippedColumns;
+  for (const auto& tile : parsedTiles) {
+    if (!tile.allTiles && tile.column < designStartCol)
+      skippedColumns.push_back(tile.column);
+  }
+  warnColumnsLeftOfDesign("memory_tile_conflict_points", skippedColumns, designStartCol);
+
+  auto tiles = aie::dtrace::filterMemoryConflictTiles(designStartCol, numCols,
+                                                      validMemRows, parsedTiles);
   if (tiles.empty()) {
     std::stringstream msg;
-    msg << "AIE dtrace: no memory_tile_conflict_points tile is inside this partition "
-        << "(start_col=" << static_cast<int>(partitionStartCol)
-        << ", num_cols=" << numCols << "). Memory conflicts will not be monitored.";
+    msg << "AIE dtrace: no memory_tile_conflict_points tile is inside the design's columns "
+        << "(partition start_col=" << static_cast<int>(partitionStartCol)
+        << ", num_cols=" << numCols
+        << ", design start column=" << static_cast<int>(designStartCol)
+        << "). Memory conflicts will not be monitored.";
     xrt_core::message::send(severity_level::error, "XRT", msg.str());
     return;
   }
@@ -2193,7 +2262,7 @@ void AieDtraceCTWriter::appendMemoryConflictsConfig(
 
   std::stringstream msg;
   msg << "AIE dtrace: Appending " << tiles.size()
-      << " memtile memory_conflicts counter(s) to CT (start_col="
+      << " memtile memory_conflicts counter(s) to CT (partition start_col="
       << static_cast<int>(partitionStartCol) << ", num_cols=" << numCols << ")";
   xrt_core::message::send(severity_level::info, "XRT", msg.str());
 }
@@ -2266,7 +2335,7 @@ bool AieDtraceCTWriter::generateCT(
 
   // Both metric families can be emitted into the same CT file. Bandwidth counters live
   // on shim tiles (row 0); the core-tile metric sets live on the core and memory modules
-  // of tiles in column 0. Memtile L2-L2 counters are appended when enabled.
+  // of tiles in the design's first column. Memtile L2-L2 counters are appended when enabled.
   // filterCountersByColumn keys by column, so all land in the matching UC group and read
   // distinct addresses.
   if (selection.includeBandwidth)

@@ -168,7 +168,9 @@ namespace xdp {
     const auto slotIdx = static_cast<xrt_core::hwctx_handle*>(ctx)->get_slotidx();
 
     const auto partition = aie::dtrace::getPartitionGeometry(hwctx);
-    AieDtraceCTWriter ctWriter(db, metadata, deviceID, partition.startCol);
+    const auto designStart = aie::dtrace::getDesignStartCol(hwctx, opLocations->second,
+                                                            metadata->getConfiguredStartCol());
+    AieDtraceCTWriter ctWriter(db, metadata, deviceID, partition.startCol, designStart.column);
 
     std::vector<std::string> ctFiles(selections.size());
     size_t generated = 0;

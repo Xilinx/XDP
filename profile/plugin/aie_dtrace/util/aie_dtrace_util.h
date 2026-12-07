@@ -6,8 +6,11 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include "aiebu/aiebu_assembler.h"
 
 extern "C" {
 #include <aie_codegen.h>
@@ -85,6 +88,25 @@ namespace xdp::aie::dtrace {
   // counter address in the CT file in somebody else's columns.
   PartitionGeometry getPartitionGeometry(void* hwctx);
 
+  // ============================ Design start column ==========================
+
+  // The partition-relative column a design starts at, and where that came from.
+  struct DesignStartCol {
+    uint8_t column = 0;
+    std::string source;
+  };
+
+  // The one place that decides the column a design starts at. Instrumentation programs
+  // and reads columns from it to the end of the partition and nothing left of it, so
+  // every user takes the column from here. configuredStartCol
+  // (control_instrumentation.start_col) is used when the partition is known, the column is
+  // inside it, and it is not left of the design's first control program. Otherwise the
+  // column is that of the first control program in opLocations (0 when there is none):
+  // no microcontroller reads anything left of it.
+  DesignStartCol getDesignStartCol(void* hwctx,
+                                   const std::vector<aiebu::aiebu_assembler::op_loc>& opLocations,
+                                   std::optional<uint8_t> configuredStartCol);
+
   // ===========================L2L2 transfer metrics ==========================================
 
   // Inter-stamp memtile halo dst paths; design points come from xrt.ini.
@@ -145,9 +167,11 @@ namespace xdp::aie::dtrace {
       const std::string& spec,
       std::vector<std::string>* droppedEntries = nullptr);
 
-  // Keeps tiles with column in [0, numCols) and row in validMemRows (if non-empty).
-  // An allTiles entry expands to every column in [0, numCols) on every row in validMemRows.
+  // Keeps tiles with column in [startCol, numCols) and row in validMemRows (if non-empty).
+  // An allTiles entry expands to every column in [startCol, numCols) on every row in
+  // validMemRows. startCol is the partition-relative column the design starts at.
   std::vector<MemoryConflictTile> filterMemoryConflictTiles(
+      uint8_t startCol,
       uint32_t numCols,
       const std::vector<uint8_t>& validMemRows,
       const std::vector<MemoryConflictTile>& tiles);

@@ -15,7 +15,7 @@ name: XDP Build
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
-    branches: [master]
+    branches: [vai_6.4]
   workflow_dispatch:
 
 concurrency:

@@ -494,7 +494,9 @@ private:
    * @brief Append the detailed_compute_io_bound DMA tiles, one per watched DMA channel
    *
    * S2MM 0, S2MM 1 and MM2S 0 at core row offsets 1, 2 and 3, each gated by PERF_CNT_2
-   * when core_dma_running_cycles.json is present.
+   * when core_dma_running_cycles.json is present. The caller ensures all of these rows
+   * are core rows (AieDtraceMetadata::DETAILED_COMPUTE_IO_BOUND_CORE_ROWS); no tile is
+   * skipped here.
    *
    * @param metricSet Label for the counters
    * @param counters [in,out] Accumulated counter list
@@ -791,7 +793,7 @@ private:
   uint8_t columnShift;
   uint8_t rowShift;
   uint8_t coreRowStart;       // Absolute row of the first AIE core row (aie_tile_row_start)
-  uint8_t coreNumRows;        // Number of AIE core rows (aie_tile_num_rows)
+  uint8_t coreAvailableRows;  // Core rows from coreRowStart (AieDtraceMetadata::availableCoreRows)
   uint8_t partitionStartCol;  // Absolute start column of the hw_context partition
   std::vector<LockStallGate> lockStallGates;  // Set by appendDmaTilesConfig; read by the probe writer
 

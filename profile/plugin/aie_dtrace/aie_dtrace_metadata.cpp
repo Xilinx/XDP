@@ -38,6 +38,15 @@ namespace xdp {
     return metrics;
   }
 
+  static constexpr const char* DETAILED_COMPUTE_IO_BOUND_METRIC_SET = "detailed_compute_io_bound";
+
+  uint8_t AieDtraceMetadata::availableCoreRows(const aie::driver_config& config)
+  {
+    const int aboveStart =
+        std::max(0, static_cast<int>(config.num_rows) - static_cast<int>(config.aie_tile_row_start));
+    return static_cast<uint8_t>(std::min<int>(config.aie_tile_num_rows, aboveStart));
+  }
+
   static constexpr const char* INPUT_PORTS_METRIC_SET = "input_ports";
   static constexpr const char* MEMORY_CONFLICTS_METRIC_SET = "memory_conflicts";
 
@@ -403,7 +412,14 @@ namespace xdp {
       metricSelections.reserve(runs.size());
       for (size_t i = 0; i < runs.size(); ++i)
         metricSelections.push_back(buildSelectionFromProfileRun(runs[i], i));
+    }
+    else {
+      metricSelections.push_back(buildSelectionFromConfigMetrics());
+    }
 
+    dropDetailedComputeIoBoundWithoutEnoughRows();
+
+    if (useProfileRuns) {
       std::stringstream msg;
       msg << "AIE dtrace: profile_runs configures " << metricSelections.size()
           << " inferences per kernel, one per metric set:";
@@ -412,11 +428,59 @@ namespace xdp {
             << metricSelections[i].describe();
       xrt_core::message::send(severity_level::info, "XRT", msg.str());
     }
-    else {
-      metricSelections.push_back(buildSelectionFromConfigMetrics());
-    }
 
     xrt_core::message::send(severity_level::info, "XRT", "Finished parsing AIE dtrace metadata.");
+  }
+
+  // detailed_compute_io_bound programs rows R..R+3 as a unit, so it runs only when all
+  // of them are core rows. The other metric sets are left exactly as configured.
+  void AieDtraceMetadata::dropDetailedComputeIoBoundWithoutEnoughRows()
+  {
+    auto& coreMetrics = configMetrics[CORE_MODULE_IDX];
+    const bool inSelections = std::any_of(metricSelections.begin(), metricSelections.end(),
+        [](const MetricSelection& s) {
+          return s.coreMetricSet == DETAILED_COMPUTE_IO_BOUND_METRIC_SET;
+        });
+    const bool inConfigMetrics = std::any_of(coreMetrics.begin(), coreMetrics.end(),
+        [](const auto& entry) { return entry.second == DETAILED_COMPUTE_IO_BOUND_METRIC_SET; });
+    if (!inSelections && !inConfigMetrics)
+      return;
+
+    const auto config = metadataReader->getDriverConfig();
+    const uint8_t available = availableCoreRows(config);
+    if (available >= DETAILED_COMPUTE_IO_BOUND_CORE_ROWS)
+      return;
+
+    std::vector<size_t> droppedInferences;
+    for (size_t i = 0; i < metricSelections.size(); ++i) {
+      if (metricSelections[i].coreMetricSet == DETAILED_COMPUTE_IO_BOUND_METRIC_SET) {
+        metricSelections[i].coreMetricSet.clear();
+        droppedInferences.push_back(i);
+      }
+    }
+
+    for (auto itr = coreMetrics.begin(); itr != coreMetrics.end();) {
+      if (itr->second == DETAILED_COMPUTE_IO_BOUND_METRIC_SET)
+        itr = coreMetrics.erase(itr);
+      else
+        ++itr;
+    }
+
+    std::stringstream msg;
+    msg << "AIE dtrace: aie_tile=" << DETAILED_COMPUTE_IO_BOUND_METRIC_SET << " needs "
+        << static_cast<int>(DETAILED_COMPUTE_IO_BOUND_CORE_ROWS)
+        << " core rows from aie_tile_row_start=" << static_cast<int>(config.aie_tile_row_start)
+        << ", but only " << static_cast<int>(available) << " are available (aie_tile_num_rows="
+        << static_cast<int>(config.aie_tile_num_rows) << ", num_rows="
+        << static_cast<int>(config.num_rows) << "); " << DETAILED_COMPUTE_IO_BOUND_METRIC_SET
+        << " is disabled";
+    if (multiInference && !droppedInferences.empty()) {
+      msg << " for profile_runs inference(s) ";
+      for (size_t i = 0; i < droppedInferences.size(); ++i)
+        msg << (i > 0 ? ", " : "") << droppedInferences[i];
+    }
+    msg << ". Other metrics are unaffected.";
+    xrt_core::message::send(severity_level::warning, "XRT", msg.str());
   }
 
   std::string MetricSelection::describe() const

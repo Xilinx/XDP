@@ -126,8 +126,18 @@ class AieDtraceMetadata {
     bool isBandwidthMetricSet(const std::string& metricSet) const;
     bool isCoreMetricSet(const std::string& metricSet) const;
     bool isMemTileMetricSet(const std::string& metricSet) const;
+    // Removes detailed_compute_io_bound from every selection (and from configMetrics)
+    // when the driver config has fewer core rows than it programs.
+    void dropDetailedComputeIoBoundWithoutEnoughRows();
 
   public:
+    // Core rows detailed_compute_io_bound programs, from aie_tile_row_start (R..R+3).
+    static constexpr uint8_t DETAILED_COMPUTE_IO_BOUND_CORE_ROWS = 4;
+
+    // Core rows from aie_tile_row_start per the compiled driver_config: aie_tile_num_rows,
+    // clamped by num_rows - aie_tile_row_start. Not a check of the live device or partition.
+    static uint8_t availableCoreRows(const aie::driver_config& config);
+
     AieDtraceMetadata(uint64_t deviceID, void* handle);
 
     uint64_t getDeviceID() { return deviceID; }

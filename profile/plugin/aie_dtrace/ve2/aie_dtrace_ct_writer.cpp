@@ -105,14 +105,14 @@ AieDtraceCTWriter::AieDtraceCTWriter(VPDatabase* database,
     , columnShift(0)
     , rowShift(0)
     , coreRowStart(0)
-    , coreNumRows(0)
+    , coreAvailableRows(0)
     , partitionStartCol(startCol)
 {
   auto config = metadata->getAIEConfigMetadata();
   columnShift = config.column_shift;
   rowShift = config.row_shift;
   coreRowStart = config.aie_tile_row_start;
-  coreNumRows = config.aie_tile_num_rows;
+  coreAvailableRows = AieDtraceMetadata::availableCoreRows(config);
 }
 
 bool AieDtraceCTWriter::generate()
@@ -1891,9 +1891,10 @@ void AieDtraceCTWriter::appendDmaTilesConfig(const std::string& metricSet,
 {
   // The tiles above the first each watch one of their own DMA channels. These events
   // belong to the DMA of whichever tile hosts them, and the first tile's memory module
-  // counters are all taken, so each channel gets a tile of its own.
+  // counters are all taken, so each channel gets a tile of its own. generateCT calls
+  // this only when every row up to the highest offset is a core row.
   using Capture = xdp::aie::dtrace::CoreDmaRunningCapture;
-  const DmaTileSpec dmaTiles[] = {
+  static constexpr DmaTileSpec dmaTiles[] = {
     {1, 0, CORE_DMA_S2MM_0_PORT, true,
      MEM_DMA_S2MM_0_STREAM_STARVATION_EVENT, MEM_DMA_S2MM_0_MEMORY_BACKPRESSURE_EVENT,
      "s2mm0", "stream_starvation", "memory_backpressure", &Capture::ifmRunning},
@@ -1905,18 +1906,18 @@ void AieDtraceCTWriter::appendDmaTilesConfig(const std::string& metricSet,
      "mm2s0", "memory_starvation", "stream_backpressure", &Capture::ofmRunning}
   };
 
+  constexpr auto maxRowOffset = [](const auto& tiles) {
+    uint8_t maxOffset = 0;
+    for (const auto& tile : tiles)
+      maxOffset = (tile.rowOffset > maxOffset) ? tile.rowOffset : maxOffset;
+    return maxOffset;
+  };
+  static_assert(maxRowOffset(dmaTiles) + 1 == AieDtraceMetadata::DETAILED_COMPUTE_IO_BOUND_CORE_ROWS,
+                "DETAILED_COMPUTE_IO_BOUND_CORE_ROWS must cover the stall tile and every DMA tile");
+
   const std::vector<Capture> captures = xdp::aie::dtrace::parseCoreDmaRunningJson();
 
   for (const auto& spec : dmaTiles) {
-    if (spec.rowOffset >= coreNumRows) {
-      std::stringstream msg;
-      msg << "AIE dtrace: " << metricSet << " skips the " << spec.dmaName
-          << " tile at core row offset " << static_cast<int>(spec.rowOffset)
-          << "; the partition has only " << static_cast<int>(coreNumRows) << " core rows.";
-      xrt_core::message::send(severity_level::warning, "XRT", msg.str());
-      continue;
-    }
-
     const uint8_t dmaRow = static_cast<uint8_t>(coreRowStart + spec.rowOffset);
     const std::string prefix = spec.dmaName;
 
@@ -2278,8 +2279,18 @@ bool AieDtraceCTWriter::generateCT(
     appendLockStarvationTileConfig(selection.coreMetricSet, allCounters, beginBlockWrites);
   }
   else if (selection.coreMetricSet == "detailed_compute_io_bound") {
-    appendComputeStallTileConfig(selection.coreMetricSet, allCounters, beginBlockWrites);
-    appendDmaTilesConfig(selection.coreMetricSet, allCounters, beginBlockWrites);
+    // All four rows or none: the metadata normally drops the set before it gets here.
+    if (coreAvailableRows < AieDtraceMetadata::DETAILED_COMPUTE_IO_BOUND_CORE_ROWS) {
+      xrt_core::message::send(severity_level::debug, "XRT",
+          "AIE dtrace: detailed_compute_io_bound needs "
+          + std::to_string(AieDtraceMetadata::DETAILED_COMPUTE_IO_BOUND_CORE_ROWS)
+          + " core rows, only " + std::to_string(coreAvailableRows)
+          + " available; no core tile counters configured.");
+    }
+    else {
+      appendComputeStallTileConfig(selection.coreMetricSet, allCounters, beginBlockWrites);
+      appendDmaTilesConfig(selection.coreMetricSet, allCounters, beginBlockWrites);
+    }
   }
   else if (!selection.coreMetricSet.empty())
     xrt_core::message::send(severity_level::warning, "XRT",

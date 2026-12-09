@@ -46,6 +46,9 @@
 //       {"interface_tile":"detailed_ddr_write_bandwidth:1"}]}
 // or the super-metric-set shorthand that expands to that same sequence:
 //   "control_instrumentation": {"profile_runs": "compute_io_bound"}
+// "detailed_compute_io_bound" is also accepted as aie_tile and as a shorthand. It
+// expands to the same five inferences, with aie_tile = detailed_compute_io_bound on
+// the first one.
 
 namespace xdp::profiling_runtime_config {
 

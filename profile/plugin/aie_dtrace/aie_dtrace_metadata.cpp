@@ -110,6 +110,10 @@ namespace xdp {
     const auto& ci = profiling_runtime_config::control_instrumentation();
     const auto& runs = ci.profile_runs;
 
+    // The start column describes the design, so it applies whether the metric
+    // sets come from the blob or from xrt.ini.
+    configStartCol = ci.start_col;
+
     const bool useProfileRuns = usingBlob && ci.has_explicit_profile_runs && !runs.empty();
     multiInference = useProfileRuns;
 
@@ -126,7 +130,7 @@ namespace xdp {
         ? runs[0].mem_tile : ci.mem_tile;
 
     // Core (aie) tile metrics (e.g. compute_io_bound). Only used to enable the
-    // metric; the tiles themselves are fixed to the first column.
+    // metric; the CT writer places the tiles in the design's first column.
     std::vector<std::string> aieMetricsSettings;
     if (usingBlob && effAieTile.has_value() && !effAieTile->empty()) {
       xrt_core::message::send(severity_level::info, "XRT",

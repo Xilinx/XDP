@@ -4,6 +4,7 @@
 #define XDP_CORE_SOURCE
 
 #include <algorithm>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -183,6 +184,28 @@ namespace xdp::profiling_runtime_config {
       return runs;
     }
 
+    // The CT writer keeps columns as uint8_t, so anything that does not fit is
+    // rejected here rather than wrapped onto some other column.
+    std::optional<uint8_t>
+    parse_start_col(const std::string& value)
+    {
+      const std::string setting = "profiling_runtime_config.control_instrumentation.start_col";
+      try {
+        size_t consumed = 0;
+        const unsigned long column = std::stoul(value, &consumed);
+        if (consumed == value.size() && column <= std::numeric_limits<uint8_t>::max()) {
+          info(setting + "='" + value + "'");
+          return static_cast<uint8_t>(column);
+        }
+      }
+      catch (const std::exception&) {
+      }
+
+      warn("Invalid value '" + setting + "=" + value + "'. Expected a partition-relative "
+           "column number from 0 to 255. start_col ignored.");
+      return std::nullopt;
+    }
+
     // Parse the control_instrumentation subtree: copy known string keys into
     // the returned struct and warn about any unknown keys.
     control_instrumentation_t
@@ -190,6 +213,7 @@ namespace xdp::profiling_runtime_config {
     {
       std::set<std::string> known_keys = tile_keys();
       known_keys.insert("profile_runs");
+      known_keys.insert("start_col");
 
       control_instrumentation_t ci;
 
@@ -243,6 +267,9 @@ namespace xdp::profiling_runtime_config {
                      "inferences are reported against these metric sets.");
           }
           ci.has_explicit_profile_runs = !ci.profile_runs.empty();
+        }
+        else if (key == "start_col") {
+          ci.start_col = parse_start_col(value);
         }
         else {
           warn_unknown_key("profiling_runtime_config.control_instrumentation", key, known_keys);

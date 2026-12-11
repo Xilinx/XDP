@@ -165,11 +165,14 @@ public:
    * @param startCol Absolute start column of the hw_context partition; added to
    *                 relative counter columns so the CT file contains absolute
    *                 hardware addresses regardless of where XRT placed the partition
+   * @param designStart Partition-relative column the design starts at, from
+   *                    aie::dtrace::getDesignStartCol
    */
   AieDtraceCTWriter(VPDatabase* database,
                      std::shared_ptr<AieDtraceMetadata> metadata,
                      uint64_t deviceId,
-                     uint8_t startCol);
+                     uint8_t startCol,
+                     uint8_t designStart);
 
   /**
    * @brief Destructor
@@ -329,9 +332,9 @@ private:
   std::string getPortDirection(const std::string& metricSet, uint64_t payload);
 
   /**
-   * @brief Get shim tile columns from partition info
+   * @brief Get the shim tile columns the design occupies
    * @param hwctx Hardware context handle
-   * @return Vector of shim tile column numbers in the partition
+   * @return Partition-relative columns designStartCol to the last column of the partition
    */
   std::vector<uint8_t> getShimTileColumns(void* hwctx);
 
@@ -795,6 +798,9 @@ private:
   uint8_t coreRowStart;       // Absolute row of the first AIE core row (aie_tile_row_start)
   uint8_t coreAvailableRows;  // Core rows from coreRowStart (AieDtraceMetadata::availableCoreRows)
   uint8_t partitionStartCol;  // Absolute start column of the hw_context partition
+  // Partition-relative column the design starts at, from aie::dtrace::getDesignStartCol.
+  // Columns left of it are neither programmed nor read.
+  uint8_t designStartCol;
   std::vector<LockStallGate> lockStallGates;  // Set by appendDmaTilesConfig; read by the probe writer
 
   // Base offsets by module type
@@ -895,12 +901,11 @@ private:
   static_assert((STALL_BCAST_CHANNELS & S2MM_BP_BCAST_CHANNELS) == 0,
                 "the backpressure channels are blocked apart from the stall channels");
 
-  // The first compute_io_bound tile uses core module counters 2 and 3 for total
-  // execution cycles and group stall, memory module counters 0-3 for the four
-  // individual stalls arriving as broadcasts. Only registers this metric fully owns are
-  // written, so no counter shares a control register with another owner.
-  static constexpr uint8_t COMPUTE_IO_CORE_COL = 0;
-
+  // The first compute_io_bound tile is in designStartCol and uses core module counters
+  // 2 and 3 for total execution cycles and group stall, memory module counters 0-3 for
+  // the four individual stalls arriving as broadcasts. Only registers this metric fully
+  // owns are written, so no counter shares a control register with another owner.
+  //
   // compute_io_bound also programs a second tile, one core row above the first, which
   // pairs the core's lock stall with each S2MM channel's starvation on its memory module
   // counters, and with each channel's memory backpressure on its core module counters.

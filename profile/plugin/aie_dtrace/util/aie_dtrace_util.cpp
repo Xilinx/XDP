@@ -403,6 +403,72 @@ namespace xdp::aie::dtrace {
     return geometry;
   }
 
+  DesignStartCol getDesignStartCol(void* hwctx,
+                                   const std::vector<aiebu::aiebu_assembler::op_loc>& opLocations,
+                                   std::optional<uint8_t> configuredStartCol)
+  {
+    // A control program starts at the lowest column it has an op location in.
+    static const std::regex controlProgram(R"(aie_runtime_control(\d+)?\.asm)");
+    std::optional<uint32_t> lowestCol;
+    for (const auto& loc : opLocations) {
+      for (const auto& li : loc.line_info) {
+        if (li.entries.empty() || !std::regex_search(li.entries.front().second, controlProgram))
+          continue;
+        if (!lowestCol || li.col < *lowestCol)
+          lowestCol = li.col;
+      }
+    }
+
+    const auto firstUcCol = static_cast<uint8_t>(lowestCol.value_or(0));
+    const auto partition = getPartitionGeometry(hwctx);
+
+    DesignStartCol start;
+    start.column = firstUcCol;
+    start.source = lowestCol ? "the first control program"
+                             : "column 0, since the ELF names no control program";
+
+    if (configuredStartCol) {
+      const std::string requested = "start_col " + std::to_string(*configuredStartCol);
+      const std::string firstUc = "column " + std::to_string(firstUcCol)
+                                + ", where the first control program starts";
+
+      if (!partition.valid) {
+        xrt_core::message::send(severity_level::warning, "XRT",
+            "AIE dtrace: The partition of this hardware context is unknown, so " + requested
+            + " cannot be checked against it. Using " + firstUc + ".");
+      }
+      else if (static_cast<uint32_t>(*configuredStartCol) >= partition.numCols) {
+        xrt_core::message::send(severity_level::warning, "XRT",
+            "AIE dtrace: " + requested + " is outside this partition (num_cols="
+            + std::to_string(partition.numCols) + "). Using " + firstUc + ".");
+      }
+      else if (*configuredStartCol < firstUcCol) {
+        xrt_core::message::send(severity_level::warning, "XRT",
+            "AIE dtrace: " + requested + " is left of " + firstUc
+            + ". No microcontroller reads the columns in between, so using column "
+            + std::to_string(firstUcCol) + ".");
+      }
+      else {
+        start.column = *configuredStartCol;
+        start.source = "control_instrumentation.start_col";
+        if (*configuredStartCol > firstUcCol)
+          xrt_core::message::send(severity_level::warning, "XRT",
+              "AIE dtrace: " + requested + " is right of " + firstUc + ". Columns "
+              + std::to_string(firstUcCol) + "-" + std::to_string(*configuredStartCol - 1)
+              + " will not be instrumented.");
+      }
+    }
+
+    std::string msg = "AIE dtrace: Instrumenting partition columns "
+                    + std::to_string(start.column);
+    if (partition.valid && partition.numCols > 0)
+      msg += "-" + std::to_string(partition.numCols - 1);
+    msg += " (start column from " + start.source + ").";
+    xrt_core::message::send(severity_level::info, "XRT", msg);
+
+    return start;
+  }
+
   std::vector<L2L2InstrumentPoint> parseL2L2DesignPoints(const std::string& spec)
   {
     std::vector<L2L2InstrumentPoint> points;
@@ -534,6 +600,7 @@ namespace xdp::aie::dtrace {
   }
 
   std::vector<MemoryConflictTile> filterMemoryConflictTiles(
+      uint8_t startCol,
       uint32_t numCols,
       const std::vector<uint8_t>& validMemRows,
       const std::vector<MemoryConflictTile>& tiles)
@@ -544,7 +611,7 @@ namespace xdp::aie::dtrace {
 
     for (const auto& tile : tiles) {
       if (tile.allTiles) {
-        for (uint32_t column = 0; column < numCols && column <= 255; ++column) {
+        for (uint32_t column = startCol; column < numCols && column <= 255; ++column) {
           for (const auto row : validMemRows) {
             MemoryConflictTile expanded;
             expanded.column = static_cast<uint8_t>(column);
@@ -555,7 +622,7 @@ namespace xdp::aie::dtrace {
         }
         continue;
       }
-      if (tile.column >= numCols)
+      if (tile.column < startCol || tile.column >= numCols)
         continue;
       if (!validMemRows.empty()
           && std::find(validMemRows.begin(), validMemRows.end(), tile.row)

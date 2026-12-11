@@ -5,6 +5,7 @@
 #define PROFILING_RUNTIME_CONFIG_DOT_H
 
 #include <climits>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -49,6 +50,13 @@
 // "detailed_compute_io_bound" is also accepted as aie_tile and as a shorthand. It
 // expands to the same five inferences, with aie_tile = detailed_compute_io_bound on
 // the first one.
+//
+// control_instrumentation may also carry "start_col", the partition-relative
+// column the design starts at, for designs compiled to leave the first columns
+// of the partition empty. Columns left of it are neither programmed nor read.
+// Without it, the column of the first microcontroller in the control program
+// is used:
+//   "control_instrumentation": {"profile_runs": "compute_io_bound", "start_col": 6}
 
 namespace xdp::profiling_runtime_config {
 
@@ -84,6 +92,10 @@ namespace xdp::profiling_runtime_config {
     // from the four fields above. Distinguishes "the user asked for multiple
     // inferences" from "the user gave one configuration the old way".
     bool has_explicit_profile_runs = false;
+
+    // Partition-relative column the design starts at. A property of the design
+    // rather than of one inference, so it is only accepted at the top level.
+    std::optional<uint8_t> start_col;
   };
 
   // Mirrors the AIE_trace_settings.* xrt.ini keys 1:1. When event_trace is

@@ -98,6 +98,10 @@ class AieDtraceMetadata {
     std::vector<MetricSelection> metricSelections;
     bool multiInference = false;
 
+    // control_instrumentation.start_col, partition-relative. Unset means the CT
+    // writer derives the start column from the control program.
+    std::optional<uint8_t> configStartCol;
+
     const aie::BaseFiletypeImpl* metadataReader = nullptr;
 
     void checkDtraceSettings();
@@ -168,6 +172,8 @@ class AieDtraceMetadata {
     // True when the user asked for a "profile_runs" sequence rather than a
     // single configuration applied to every inference.
     bool isMultiInference() const { return multiInference; }
+
+    std::optional<uint8_t> getConfiguredStartCol() const { return configStartCol; }
 
     bool aieMetadataEmpty() { return metadataReader == nullptr; }
 

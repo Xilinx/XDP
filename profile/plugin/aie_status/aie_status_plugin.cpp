@@ -39,7 +39,6 @@
 #ifdef XDP_VE2_BUILD
 #include "core/common/shim/hwctx_handle.h"
 #include "core/common/api/hw_context_int.h"
-#include "shim_ve2/xdna_hwctx.h"
 #else
 #include "core/edge/user/shim.h"
 #endif
@@ -50,18 +49,21 @@ namespace {
 #ifdef XDP_VE2_BUILD
     xrt::hw_context context = xrt_core::hw_context_int::create_hw_context_from_implementation(devHandle);
     auto hwctx_hdl = static_cast<xrt_core::hwctx_handle*>(context);
-    auto hwctx_obj = dynamic_cast<shim_xdna_edge::xdna_hwctx*>(hwctx_hdl);
-    auto aieArray = hwctx_obj->get_aie_array();
+    try {
+      return hwctx_hdl->get_aie_dev();
+    }
+    catch (const xrt_core::error&) {
+      return nullptr;  // hwctx has no AIE array
+    }
 #else
     auto drv = ZYNQ::shim::handleCheck(devHandle);
     if (!drv)
       return nullptr;
     auto aieArray = drv->getAieArray();
-#endif
-
     if (!aieArray)
       return nullptr;
     return aieArray->get_dev();
+#endif
   }
 
   static void* allocateAieDevice(void* devHandle)

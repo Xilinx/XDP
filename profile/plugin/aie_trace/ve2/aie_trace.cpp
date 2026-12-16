@@ -14,6 +14,7 @@
 #include "xdp/profile/database/static_info/aie_constructs.h"
 #include "xdp/profile/device/tracedefs.h"
 #include "core/common/message.h"
+#include "core/common/time.h"
 
 #include <algorithm>
 #include <cmath>
@@ -26,7 +27,6 @@
 #include "core/common/api/hw_context_int.h"
 #if defined (XDP_VE2_ZOCL_BUILD) // ZOCL build
 #include "core/common/shim/hwctx_handle.h"
-#include "shim_ve2/xdna_hwctx.h"
 #endif
 #endif
 
@@ -36,9 +36,12 @@ namespace {
   {
     xrt::hw_context context = xrt_core::hw_context_int::create_hw_context_from_implementation(devHandle);
     auto hwctx_hdl = static_cast<xrt_core::hwctx_handle*>(context);
-    auto hwctx_obj = dynamic_cast<shim_xdna_edge::xdna_hwctx*>(hwctx_hdl);
-    auto aieArray = hwctx_obj->get_aie_array();
-    return aieArray->get_dev();
+    try {
+      return hwctx_hdl->get_aie_dev();
+    }
+    catch (const xrt_core::error&) {
+      return nullptr;  // hwctx has no AIE array
+    }
   }
 
   static void* allocateAieDevice(void* devHandle)

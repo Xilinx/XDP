@@ -118,12 +118,9 @@ namespace xdp {
     if (selections.empty())
       return;
 
-    if (std::all_of(selections.begin(), selections.end(),
-                    [](const MetricSelection& s) { return s.empty(); })) {
-      xrt_core::message::send(severity_level::info, "XRT",
-          "AIE dtrace: No metrics configured; skipping CT generation.");
-      return;
-    }
+    // Selections that resolve to no counters are no longer skipped: with
+    // aie_dtrace=true they produce the default timestamps-only CT. Counters are
+    // layered on top only when a metric set is configured.
 
     std::string ctFile;
 
@@ -182,8 +179,7 @@ namespace xdp {
         xrt_core::message::send(severity_level::info, "XRT",
             "AIE dtrace: No metrics configured for inference "
             + std::to_string(i)
-            + " of kernel '" + kernel_name + "'; no CT will be generated for it.");
-        continue;
+            + " of kernel '" + kernel_name + "'; generating a timestamps-only CT.");
       }
 
       // run_uid is the run object whose constructor builds these files. Two

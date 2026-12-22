@@ -158,8 +158,11 @@ namespace xdp {
           xrt_core::config::get_aie_dtrace_settings_tile_based_interface_tile_metrics();
       if (!tileBased.empty())
         metricsSettings = getSettingsVector(tileBased);
-      else
-        metricsSettings = getSettingsVector("all:peak_read_bandwidth");
+      // No implicit interface-tile default: when nothing is configured we leave
+      // metricsSettings empty so the context resolves to an empty MetricSelection.
+      // With aie_dtrace=true this yields a timestamps-only CT (no performance
+      // counters). Bandwidth counters are only programmed when explicitly
+      // requested via the blob or tile_based_interface_tile_metrics.
     }
 
     getConfigMetricsForInterfaceTiles(SHIM_MODULE_IDX, metricsSettings);

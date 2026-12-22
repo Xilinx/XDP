@@ -1307,7 +1307,9 @@ void AieDtraceCTWriter::writePlioReadWindowProbes(
   // counter is read before any gate resets its counter 2.
   auto writeTimestampProbe = [&](const ASMFileInfo& asmFileInfo,
                                  const std::vector<uint32_t>& lines) {
-    if (lines.empty() || asmFileInfo.counters.empty())
+    // A timestamps-only CT (no counters) still emits a ts_ read per line; the
+    // per-counter read_reg loop below simply produces nothing.
+    if (lines.empty())
       return;
 
     const std::string basename = fs::path(asmFileInfo.filename).filename().string();
@@ -1379,8 +1381,8 @@ void AieDtraceCTWriter::writePlioReadWindowProbes(
   };
 
   for (const auto& asmFileInfo : asmFileInfoList) {
-    if (asmFileInfo.counters.empty())
-      continue;
+    // Do not skip counterless control programs: in the timestamps-only default
+    // they still carry SAVE_TIMESTAMPS lines that must become ts_ jprobes.
 
     std::vector<CTCounterInfo> clockCounters;
     for (const auto& ctr : asmFileInfo.counters) {
@@ -2384,11 +2386,13 @@ bool AieDtraceCTWriter::generateCT(
         "AIE dtrace: Unsupported mem tile metric set '" + selection.memTileMetricSet
         + "'; no mem tile counters configured.");
 
-  if (allCounters.empty()) {
-    xrt_core::message::send(severity_level::warning, "XRT",
-        "AIE dtrace: No counters configured; CT file will not be generated.");
-    return false;
-  }
+  // No counters is not an error: with aie_dtrace=true this is the default
+  // timestamps-only configuration. The CT still brackets the run with
+  // ts_start/ts_end and emits a ts_ jprobe at every SAVE_TIMESTAMPS line; it
+  // just carries no performance-counter reads or begin-block register writes.
+  if (allCounters.empty())
+    xrt_core::message::send(severity_level::info, "XRT",
+        "AIE dtrace: No counters configured; writing timestamps-only CT.");
 
   extendLastUcToMaxConfiguredColumn(asmFileInfoList, allCounters);
 

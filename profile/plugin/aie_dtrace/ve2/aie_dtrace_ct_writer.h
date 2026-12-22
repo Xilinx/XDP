@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <regex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,12 @@ class VPDatabase;
 class AieDtraceMetadata;
 struct AIECounter;
 struct MetricSelection;
+
+// All run objects of one kernel in one HW context, not an inference history.
+struct CTRunMetadata {
+  std::set<uint32_t> runIds;
+  std::string elfUuid;  // Empty when the ELF has no usable configuration UUID.
+};
 
 /**
  * @brief Information about a SAVE_TIMESTAMPS instruction found in ASM files
@@ -247,12 +254,16 @@ public:
    *                  Mem tile counters (output_channels_details,
    *                  mm2s_channels_details) are selection.memTileMetricSet
    *                  and selection.memTileChannel.
+   * @param runs Kernel run pool, if the CT is generated for an XRT run.
    * @return true if CT file was generated successfully, false otherwise
    */
   bool generateCT(const std::string& outputPath,
                   void* hwctx,
                   const std::vector<aiebu::aiebu_assembler::op_loc>& opLocations,
-                  const MetricSelection& selection);
+                  const MetricSelection& selection,
+                  const CTRunMetadata& runs = {});
+
+  static bool updateRunMetadata(const std::string& outputPath, const CTRunMetadata& runs);
 
 private:
   /**
@@ -776,7 +787,8 @@ private:
   bool writeCounterCTFile(const std::vector<ASMFileInfo>& asmFileInfoList,
                           const std::vector<CTCounterInfo>& allCounters,
                           const std::map<int, std::vector<CTRegisterWrite>>& beginWritesByUc,
-                          const std::string& outputPath);
+                          const std::string& outputPath,
+                          const CTRunMetadata& runs);
 
   std::vector<CTRegisterWrite> generateMemtilePerfCounterConfig(
       uint8_t column,

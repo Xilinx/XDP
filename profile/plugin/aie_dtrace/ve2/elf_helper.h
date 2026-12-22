@@ -3,6 +3,7 @@
 #ifndef XDP_AIE_DTRACE_VE2_ELF_HELPER_H
 #define XDP_AIE_DTRACE_VE2_ELF_HELPER_H
 
+#include <string>
 #include <vector>
 
 namespace xdp {
@@ -12,6 +13,10 @@ namespace xdp {
 // header conflicts.
 std::vector<char>
 get_elf_buffer(void* elf_handle);
+
+// FlexMLRT's elf_uid format: 32 lowercase hex digits, or empty if unavailable.
+std::string
+get_elf_cfg_uuid(void* elf_handle);
 
 } // namespace xdp
 

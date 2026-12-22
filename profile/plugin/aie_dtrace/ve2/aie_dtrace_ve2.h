@@ -14,6 +14,7 @@
 #include "core/edge/common/aie_parser.h"
 #include "xdp/profile/plugin/aie_dtrace/aie_dtrace_impl.h"
 #include "xdp/profile/plugin/aie_dtrace/util/aie_dtrace_util.h"
+#include "xdp/profile/plugin/aie_dtrace/ve2/aie_dtrace_ct_writer.h"
 #include "xaiefal/xaiefal.hpp"
 
 extern "C" {
@@ -44,7 +45,7 @@ namespace xdp {
       void computeOpLocations(void* elf_handle, const std::string& kernel_name);
       void generateCTFiles(void* hwctx, uint32_t run_uid, const std::string& kernel_name,
                            void* elf_handle);
-      const std::vector<std::string>* findCTFiles(const std::string& kernel_name) const;
+      const std::vector<std::string>* registerRun(const std::string& kernel_name, uint32_t run_uid);
 
       // Serializes every mutable member below. One instance exists per hardware
       // context, but XRT lets an application construct and start runs on the
@@ -53,12 +54,13 @@ namespace xdp {
 
       std::map<std::string, std::vector<aiebu::aiebu_assembler::op_loc>> m_op_locations_cache;
 
-      // Kernel name -> one CT path per configured inference, in execution
-      // order. An entry is empty when that inference's CT could not be
-      // generated. Generated once per kernel at run construction and then
-      // shared by every run object of that kernel, since the ELF, and so the
-      // SAVE_TIMESTAMPS locations, are identical across them.
-      std::map<std::string, std::vector<std::string>> m_ct_files;
+      // The whole kernel pool shares the ELF and every metric-set CT. An
+      // empty path means the corresponding inference has no generated CT.
+      struct KernelCTs {
+        std::vector<std::string> files;
+        CTRunMetadata runs;
+      };
+      std::map<std::string, KernelCTs> m_ct_files;
 
       // Kernel name -> inferences started so far on this hardware context.
       // Counted at start rather than at construction because an application is

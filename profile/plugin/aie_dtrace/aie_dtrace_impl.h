@@ -51,9 +51,9 @@ namespace xdp {
                                    const std::string& /*kernel_name*/,
                                    void* /*elf_handle*/) {}
 
-    // Called on every xrt::run start: advances this kernel's inference counter
-    // and hands the matching pre-generated CT to XRT. Does nothing unless a
-    // multi-inference sequence is configured.
+    // Called on every xrt::run start: registers previously unseen clone UIDs.
+    // For multi-inference sequences, also advances the kernel's inference
+    // counter and hands the matching pre-generated CT to XRT.
     virtual void applyCTForRun(void* /*run_impl_ptr*/, void* /*hwctx*/, uint32_t /*run_uid*/,
                                const std::string& /*kernel_name*/) {}
 

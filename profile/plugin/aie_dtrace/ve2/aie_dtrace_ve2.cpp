@@ -132,14 +132,14 @@ namespace xdp {
       if (!m_ct_files.count(kernel_name))
         generateCTFiles(hwctx, run_uid, kernel_name, elf_handle);
 
+      const auto* ctFiles = registerRun(kernel_name, run_uid);
+
       // A single metric set describes every inference, so the CT is programmed
       // once here and run start has nothing left to select. A multi-inference
       // sequence cannot be resolved yet, since which CT applies depends on the
       // inference number, which is only known at start.
-      if (!metadata->isMultiInference()) {
-        if (const auto* ctFiles = findCTFiles(kernel_name))
-          ctFile = ctFiles->front();
-      }
+      if (ctFiles && !metadata->isMultiInference())
+        ctFile = ctFiles->front();
     }
 
     if (!ctFile.empty())
@@ -169,7 +169,9 @@ namespace xdp {
                                                             metadata->getConfiguredStartCol());
     AieDtraceCTWriter ctWriter(db, metadata, deviceID, partition.startCol, designStart.column);
 
-    std::vector<std::string> ctFiles(selections.size());
+    KernelCTs kernelCTs;
+    kernelCTs.runs = {{run_uid}, xdp::get_elf_cfg_uuid(elf_handle)};
+    kernelCTs.files.resize(selections.size());
     size_t generated = 0;
 
     for (size_t i = 0; i < selections.size(); ++i) {
@@ -198,10 +200,12 @@ namespace xdp {
       const auto tempPath = std::filesystem::path(finalPath).concat(
           ".tmp." + std::to_string(run_uid));
 
-      if (!ctWriter.generateCT(tempPath.string(), hwctx, opLocations->second, selection))
-        continue;
-
       std::error_code ec;
+      if (!ctWriter.generateCT(tempPath.string(), hwctx, opLocations->second, selection, kernelCTs.runs)) {
+        std::filesystem::remove(tempPath, ec);
+        continue;
+      }
+
       std::filesystem::rename(tempPath, finalPath, ec);
       if (ec) {
         xrt_core::message::send(severity_level::warning, "XRT",
@@ -211,13 +215,13 @@ namespace xdp {
         continue;
       }
 
-      ctFiles[i] = finalPath.string();
+      kernelCTs.files[i] = finalPath.string();
       ++generated;
 
       xrt_core::message::send(severity_level::debug, "XRT",
           "AIE dtrace: CT generated for kernel '" + kernel_name + "' inference "
           + std::to_string(i)
-          + " (" + selection.describe() + "): " + ctFiles[i]);
+          + " (" + selection.describe() + "): " + kernelCTs.files[i]);
     }
 
     if (generated == 0) {
@@ -228,14 +232,26 @@ namespace xdp {
     }
 
     aie::dtrace::initDtraceOutputConfig();
-    m_ct_files.emplace(kernel_name, std::move(ctFiles));
+    m_ct_files.emplace(kernel_name, std::move(kernelCTs));
   }
 
   const std::vector<std::string>*
-  AieDtrace_VE2Impl::findCTFiles(const std::string& kernel_name) const
+  AieDtrace_VE2Impl::registerRun(const std::string& kernel_name, uint32_t run_uid)
   {
     auto itr = m_ct_files.find(kernel_name);
-    return (itr == m_ct_files.end()) ? nullptr : &itr->second;
+    if (itr == m_ct_files.end())
+      return nullptr;
+
+    auto& kernel = itr->second;
+    if (kernel.runs.runIds.insert(run_uid).second) {
+      for (const auto& file : kernel.files) {
+        if (!file.empty() && !AieDtraceCTWriter::updateRunMetadata(file, kernel.runs))
+          xrt_core::message::send(severity_level::warning, "XRT",
+              "AIE dtrace: Could not update run metadata in '" + file
+              + "' for run uid=" + std::to_string(run_uid));
+      }
+    }
+    return &kernel.files;
   }
 
   void AieDtrace_VE2Impl::applyCTForRun(void* run_impl_ptr, void* /*hwctx*/, uint32_t run_uid,
@@ -244,16 +260,17 @@ namespace xdp {
     if (!xrt_core::config::get_aie_dtrace())
       return;
 
-    // A single metric set was programmed onto this run at construction and
-    // covers every one of its inferences, so there is nothing to select here.
-    if (!metadata->isMultiInference())
-      return;
-
     std::string ctFile;
     uint64_t inferenceNumber = 0;
 
     {
       std::lock_guard<std::mutex> lock(m_mutex);
+
+      // Clones inherit the CT but get a new UID without a constructor hook.
+      // Even a single metric set needs to record the clone on its first start.
+      const auto* ctFiles = registerRun(kernel_name, run_uid);
+      if (!metadata->isMultiInference())
+        return;
 
       // 0-based. The map keeps the count of inferences started, so the value
       // returned here is the index of this one and the stored value is the
@@ -262,7 +279,6 @@ namespace xdp {
       // list, or the five a super metric set expands to.
       inferenceNumber = m_inference_counts[kernel_name]++;
 
-      const auto* ctFiles = findCTFiles(kernel_name);
       if (!ctFiles) {
         // Only on the kernel's first inference: an application that runs
         // thousands of them should not get thousands of identical warnings.

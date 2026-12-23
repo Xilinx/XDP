@@ -14,6 +14,7 @@
 #include "xdp/profile/plugin/vp_base/profiling_runtime_config.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -22,6 +23,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #include <boost/property_tree/ptree.hpp>
@@ -29,6 +31,27 @@
 namespace xdp {
 
 namespace {
+
+constexpr std::string_view runMetadataBegin = "# RUN_METADATA_BEGIN\n";
+constexpr std::string_view runMetadataEnd = "# RUN_METADATA_END\n";
+
+std::string
+formatRunMetadata(const CTRunMetadata& runs)
+{
+  std::string block{runMetadataBegin};
+  block += "# {\"run_ids\":[";
+  const char* separator = "";
+  for (auto id : runs.runIds) {
+    block += separator;
+    block += std::to_string(id);
+    separator = ",";
+  }
+  block += "],\"elf_uuid\":";
+  block += runs.elfUuid.empty() ? "null" : "\"" + runs.elfUuid + "\"";
+  block += "}\n";
+  block += runMetadataEnd;
+  return block;
+}
 
 // detailed_ddr_read_bandwidth / detailed_ddr_write_bandwidth program 4 shim
 // performance counters with direct NoC0 DMA events (task/lock/starvation/
@@ -1142,7 +1165,6 @@ void AieDtraceCTWriter::writeRegisterWrites(
 void AieDtraceCTWriter::writeCounterMetadata(
     std::ofstream& ctFile, const std::vector<ASMFileInfo>& asmFileInfoList)
 {
-  ctFile << "@blockopen\n";
   ctFile << "# COUNTER_METADATA_BEGIN\n";
   ctFile << "# {\n";
 
@@ -1211,14 +1233,44 @@ void AieDtraceCTWriter::writeCounterMetadata(
 
   ctFile << "# }\n";
   ctFile << "# COUNTER_METADATA_END\n";
-  ctFile << "@blockclose\n";
+}
+
+bool AieDtraceCTWriter::updateRunMetadata(const std::string& outputPath, const CTRunMetadata& runs)
+{
+  // Never modify a CT in place: another run may be opening it for programming.
+  std::ifstream input(outputPath, std::ios::binary | std::ios::ate);
+  const std::streamoff size = input.tellg();
+  if (size <= 0)
+    return false;
+  std::string contents(static_cast<size_t>(size), '\0');
+  if (!input.seekg(0).read(contents.data(), size))
+    return false;
+
+  const auto begin = contents.find(runMetadataBegin);
+  const auto end = contents.find(runMetadataEnd);
+  if (begin == std::string::npos || end == std::string::npos || end <= begin)
+    return false;
+  contents.replace(begin, end + runMetadataEnd.size() - begin, formatRunMetadata(runs));
+
+  const auto tempPath = outputPath + ".tmp.runs." + std::to_string(runs.runIds.size());
+  auto* output = std::fopen(tempPath.c_str(), "wbx");
+  if (!output)
+    return false;
+  const auto written = std::fwrite(contents.data(), 1, contents.size(), output);
+  if (std::fclose(output) == 0 && written == contents.size()
+      && std::rename(tempPath.c_str(), outputPath.c_str()) == 0)
+    return true;
+
+  std::remove(tempPath.c_str());
+  return false;
 }
 
 bool AieDtraceCTWriter::writeCounterCTFile(
     const std::vector<ASMFileInfo>& asmFileInfoList,
     const std::vector<CTCounterInfo>& allCounters,
     const std::map<int, std::vector<CTRegisterWrite>>& beginWritesByUc,
-    const std::string& outputPath)
+    const std::string& outputPath,
+    const CTRunMetadata& runs)
 {
   std::ofstream ctFile(outputPath);
 
@@ -1248,7 +1300,11 @@ bool AieDtraceCTWriter::writeCounterCTFile(
     ctFile << "    ts_start = timestamp32()\n";
     writeRegisterWrites(ctFile, writes);
     if (!metadataWritten) {
+      ctFile << "@blockopen\n";
+      if (!runs.runIds.empty())
+        ctFile << formatRunMetadata(runs);
       writeCounterMetadata(ctFile, asmFileInfoList);
+      ctFile << "@blockclose\n";
       metadataWritten = true;
     }
     ctFile << "}\n\n";
@@ -1264,6 +1320,11 @@ bool AieDtraceCTWriter::writeCounterCTFile(
   ctFile << "}\n";
 
   ctFile.close();
+  if (!ctFile) {
+    xrt_core::message::send(severity_level::warning, "XRT",
+        "AIE dtrace: Failed to write CT file: " + outputPath);
+    return false;
+  }
 
   std::stringstream msg;
   msg << "Generated CT file: " << outputPath
@@ -2316,7 +2377,8 @@ bool AieDtraceCTWriter::generateCT(
     const std::string& outputPath,
     void* hwctx,
     const std::vector<aiebu::aiebu_assembler::op_loc>& opLocations,
-    const MetricSelection& selection)
+    const MetricSelection& selection,
+    const CTRunMetadata& runs)
 {
   if (opLocations.empty()) {
     xrt_core::message::send(severity_level::debug, "XRT",
@@ -2401,7 +2463,7 @@ bool AieDtraceCTWriter::generateCT(
   }
 
   auto beginWritesByUc = groupBeginWritesByUc(beginBlockWrites, asmFileInfoList);
-  return writeCounterCTFile(asmFileInfoList, allCounters, beginWritesByUc, outputPath);
+  return writeCounterCTFile(asmFileInfoList, allCounters, beginWritesByUc, outputPath, runs);
 }
 
 bool AieDtraceCTWriter::generateBandwidthCT(

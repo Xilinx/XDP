@@ -1733,10 +1733,13 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generatePlioPerfCounterConfig(
       setStartOnly(cfg.counterNumber, static_cast<uint8_t>(PL_USER_EVENT_1));
     }
     else if (cfg.eventType == "running_tlast") {
-      // First south port, monitor slot 0. The first Port Running event starts
-      // the counter, and it counts every clock until Port TLAST. The next
-      // packet's Running event starts it again, so the value sums those windows.
-      setCounter(cfg.counterNumber, runningEvent(0), tlastEvent(0));
+      // First south port, monitor slot 0. Counter 5 counts the combo-latched
+      // "transfer in progress" level built below (SHIM_COMBO_EVENT_2): it ticks
+      // every clock from the first Port Running through Port TLAST, including the
+      // stall and idle cycles in between. Event-count mode (start == stop) so the
+      // value advances live and can be read mid-transfer at any probe. The next
+      // packet re-arms the latch, so the value sums those windows.
+      setCounter(cfg.counterNumber, SHIM_COMBO_EVENT_2_EVENT, SHIM_COMBO_EVENT_2_EVENT);
     }
   }
 
@@ -1746,6 +1749,45 @@ std::vector<CTRegisterWrite> AieDtraceCTWriter::generatePlioPerfCounterConfig(
     w.value = value;
     w.comment = "PLIO PerfCtrl " + formatAddress(offset) + " @ col " + std::to_string(column);
     writes.push_back(w);
+  }
+
+  // Build the "transfer in progress" latch that counter 5 (running_tlast) counts.
+  // inProgress = (Port_Running_0 OR inProgress) AND NOT Port_TLAST_0, with
+  // COMBO_EVENT_2 fed back into input B as the held state:
+  //   combo0 = A OR B  = Running OR held
+  //   combo1 = C OR D  = TLAST
+  //   combo2 = combo0 AND NOT combo1 = (Running OR held) AND NOT TLAST = inProgress
+  // The latch is cleared (B = NONE) then armed (B = COMBO_EVENT_2) so it starts low and
+  // does not count pre-transfer idle, mirroring the core-module lock-stall gate.
+  const bool hasRunningTlast = std::any_of(configs.begin(), configs.end(),
+      [](const BandwidthCounterConfig& c) { return c.eventType == "running_tlast"; });
+
+  if (hasRunningTlast) {
+    const uint32_t runningId = runningEvent(0);
+    const uint32_t tlastId   = tlastEvent(0);
+    const uint32_t comboControl =
+        COMBO_OR | (COMBO_OR << 8) | (COMBO_AND_NOT_E2 << 16);
+    const uint32_t comboInputsArmed =
+        runningId
+      | (static_cast<uint32_t>(SHIM_COMBO_EVENT_2_EVENT) << 8)
+      | (tlastId << 16)
+      | (tlastId << 24);
+    const uint32_t comboInputsCleared = comboInputsArmed & ~0x0000FF00u; // B = NONE
+
+    auto addCombo = [&](uint64_t offset, uint32_t value, const std::string& what) {
+      CTRegisterWrite w;
+      w.address = tileAddress + offset;
+      w.value = value;
+      w.comment = "PLIO combo " + what + " @ col " + std::to_string(column);
+      writes.push_back(w);
+    };
+
+    addCombo(PL_COMBO_EVENT_CONTROL, comboControl,
+             "control (combo0 = Running OR held, combo1 = TLAST, combo2 = combo0 AND NOT TLAST)");
+    addCombo(PL_COMBO_EVENT_INPUTS, comboInputsCleared,
+             "inputs (A = Port_Running_0, C/D = Port_TLAST_0, B = NONE): clear the hold");
+    addCombo(PL_COMBO_EVENT_INPUTS, comboInputsArmed,
+             "inputs (B = Combo_Event_2 feedback): arm the hold");
   }
 
   return writes;

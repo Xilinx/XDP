@@ -1035,12 +1035,24 @@ private:
   // PLIO read: running and stalled per south port, start event == stop event.
   // The first port uses counters 0 and 1. Counter 2 counts clocks from PL User
   // Event 1 until the running counter reaches the current byte ceiling. A
-  // second port uses counters 3 and 4. Counter 5 counts every clock from the
-  // first port's first Port Running event until Port TLAST.
+  // second port uses counters 3 and 4. Counter 5 counts every clock the first
+  // port is mid-transfer (first Port Running through Port TLAST, including the
+  // stall and idle cycles in between). That "transfer in progress" state is a
+  // combo-event latch (see the PL combo constants below) which counter 5 counts
+  // in event mode, so its value ticks live and can be read at any probe.
   static constexpr uint8_t PLIO_COUNTERS_PER_STREAM = 2;
   static constexpr uint8_t MAX_PLIO_STREAM_PORTS = 2;
   static constexpr uint8_t PLIO_CLOCK_COUNTER = 2;
   static constexpr uint8_t PLIO_RUNNING_TLAST_COUNTER = 5;
+
+  // AIE2PS shim/PL module combo-event block. Same tile-relative offsets as the core
+  // module combo block (0x34400/0x34404), but the PL module's four event-select fields
+  // are 8 bits each, so the >127 stream-switch port events fit. COMBO_EVENT_2 is the
+  // final combo output (shim event 9: combo_event_0=7, _1=8, _2=9). It is fed back into
+  // input B to form the self-holding "transfer in progress" latch that counter 5 counts.
+  static constexpr uint64_t PL_COMBO_EVENT_INPUTS  = 0x00034400;
+  static constexpr uint64_t PL_COMBO_EVENT_CONTROL = 0x00034404;
+  static constexpr uint8_t  SHIM_COMBO_EVENT_2_EVENT = 9;
 
   // AIE2PS shim PL module. Event generate is what XAie_EventGenerate writes
   // for XAIE_PL_MOD (XAIE2PSGBL_PL_MODULE_EVENT_GENERATE). The value is
